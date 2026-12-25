@@ -1,11 +1,8 @@
 name: Build Main Docs
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "docs/**"
+  # fork 未启用 GitHub Pages, 禁用自动部署, 仅保留手动触发
+  workflow_dispatch:
 
 jobs:
   doc:

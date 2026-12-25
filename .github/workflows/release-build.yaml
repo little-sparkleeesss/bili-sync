@@ -1,13 +1,12 @@
 name: Build Main Binary And Release
 
 on:
-  push:
-    tags:
-      - v*
+  # fork 使用手动触发的 Docker 镜像工作流, 不走上游 tag release 流程
+  workflow_dispatch:
 
 jobs:
   build-binary:
-    uses: amtoaer/bili-sync/.github/workflows/build-binary.yaml@main
+    uses: ./.github/workflows/build-binary.yaml
   github-release:
     name: Create GitHub Release
     needs: build-binary
