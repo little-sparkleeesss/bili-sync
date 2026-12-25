@@ -19,6 +19,8 @@ on:
 jobs:
   build-binary:
     uses: ./.github/workflows/build-binary.yaml
+    with:
+      platforms: ${{ inputs.platforms }}
 
   docker:
     name: Build And Push Docker Image

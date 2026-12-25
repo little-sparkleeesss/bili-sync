@@ -2,8 +2,61 @@ name: Build Binary
 
 on:
   workflow_call:
+    inputs:
+      platforms:
+        description: 要构建的目标平台(逗号分隔的 Docker 平台名), 留空构建全部平台
+        type: string
+        required: false
+        default: ""
 
 jobs:
+  prepare:
+    name: Prepare build matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.value }}
+    steps:
+      - name: Generate build matrix
+        id: matrix
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+
+          all_platforms = [
+              ("Linux-armv7", "ubuntu-24.04", "armv7-unknown-linux-musleabihf", "bili-sync-rs", "bili-sync-rs-Linux-armv7-musl.tar.gz"),
+              ("Linux-x86_64", "ubuntu-24.04", "x86_64-unknown-linux-musl", "bili-sync-rs", "bili-sync-rs-Linux-x86_64-musl.tar.gz"),
+              ("Linux-aarch64", "ubuntu-24.04", "aarch64-unknown-linux-musl", "bili-sync-rs", "bili-sync-rs-Linux-aarch64-musl.tar.gz"),
+              ("macOS-x86_64", "macOS-latest", "x86_64-apple-darwin", "bili-sync-rs", "bili-sync-rs-Darwin-x86_64.tar.gz"),
+              ("macOS-aarch64", "macOS-latest", "aarch64-apple-darwin", "bili-sync-rs", "bili-sync-rs-Darwin-aarch64.tar.gz"),
+              ("Windows-x86_64", "windows-latest", "x86_64-pc-windows-msvc", "bili-sync-rs.exe", "bili-sync-rs-Windows-x86_64.zip"),
+          ]
+          linux_map = {
+              "linux/amd64": "Linux-x86_64",
+              "linux/arm64": "Linux-aarch64",
+              "linux/arm/v7": "Linux-armv7",
+          }
+          requested = [p.strip() for p in os.environ.get("PLATFORMS", "").split(",") if p.strip()]
+          if requested:
+              unknown = [p for p in requested if p not in linux_map]
+              if unknown:
+                  raise SystemExit("unsupported platforms: " + ", ".join(unknown))
+              wanted = {linux_map[p] for p in requested}
+              all_platforms = [p for p in all_platforms if p[0] in wanted]
+          selected = [
+              {
+                  "release_for": release_for,
+                  "os": os_name,
+                  "target": target,
+                  "bin": binary,
+                  "name": archive,
+              }
+              for release_for, os_name, target, binary, archive in all_platforms
+          ]
+          print("value=" + json.dumps({"platform": selected}, separators=(",", ":")))
+          PY
   build-frontend:
     name: Build frontend
     runs-on: ubuntu-24.04
@@ -35,41 +88,10 @@ jobs:
           path: web/build
   build:
     name: Build bili-sync-rs for ${{ matrix.platform.release_for }}
-    needs: build-frontend
+    needs: [build-frontend, prepare]
     runs-on: ${{ matrix.platform.os }}
     strategy:
-      matrix:
-        platform:
-          - release_for: Linux-armv7
-            os: ubuntu-24.04
-            target: armv7-unknown-linux-musleabihf
-            bin: bili-sync-rs
-            name: bili-sync-rs-Linux-armv7-musl.tar.gz
-          - release_for: Linux-x86_64
-            os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            bin: bili-sync-rs
-            name: bili-sync-rs-Linux-x86_64-musl.tar.gz
-          - release_for: Linux-aarch64
-            os: ubuntu-24.04
-            target: aarch64-unknown-linux-musl
-            bin: bili-sync-rs
-            name: bili-sync-rs-Linux-aarch64-musl.tar.gz
-          - release_for: macOS-x86_64
-            os: macOS-latest
-            target: x86_64-apple-darwin
-            bin: bili-sync-rs
-            name: bili-sync-rs-Darwin-x86_64.tar.gz
-          - release_for: macOS-aarch64
-            os: macOS-latest
-            target: aarch64-apple-darwin
-            bin: bili-sync-rs
-            name: bili-sync-rs-Darwin-aarch64.tar.gz
-          - release_for: Windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin: bili-sync-rs.exe
-            name: bili-sync-rs-Windows-x86_64.zip
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
