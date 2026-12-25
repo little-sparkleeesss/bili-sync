@@ -11,10 +11,10 @@ use validator::Validate;
 use crate::bilibili::{Credential, DanmakuOption, FilterOption};
 use crate::config::args::ARGS;
 use crate::config::default::{
-    default_auth_token, default_bind_address, default_collection_path, default_favorite_path, default_submission_path,
-    default_time_format,
+    default_auth_token, default_bind_address, default_collection_path, default_download_chunk_size,
+    default_favorite_path, default_submission_path, default_time_format,
 };
-use crate::config::item::{ConcurrentLimit, NFOTimeType, SkipOption, Trigger};
+use crate::config::item::{ConcurrentLimit, DanmakuUpdatePolicy, NFOTimeType, SkipOption, Trigger};
 use crate::notifier::Notifier;
 use crate::utils::model::{load_db_config, save_db_config};
 
@@ -33,6 +33,8 @@ pub struct Config {
     pub filter_option: FilterOption,
     pub danmaku_option: DanmakuOption,
     #[serde(default)]
+    pub danmaku_update_policy: DanmakuUpdatePolicy,
+    #[serde(default)]
     pub skip_option: SkipOption,
     pub video_name: String,
     pub page_name: String,
@@ -50,6 +52,8 @@ pub struct Config {
     pub upper_path: PathBuf,
     pub nfo_time_type: NFOTimeType,
     pub concurrent_limit: ConcurrentLimit,
+    #[serde(default = "default_download_chunk_size")]
+    pub download_chunk_size: u64,
     pub time_format: String,
     pub cdn_sorting: bool,
     #[serde(default)]
@@ -89,6 +93,9 @@ impl Config {
         if !(self.concurrent_limit.video > 0 && self.concurrent_limit.page > 0) {
             errors.push("video 和 page 允许的并发数必须大于 0");
         }
+        if !(1..=256).contains(&self.download_chunk_size) {
+            errors.push("下载分块大小必须在 1 到 256 MiB 之间");
+        }
         match &self.interval {
             Trigger::Interval(secs) => {
                 if *secs <= 60 {
@@ -107,6 +114,9 @@ impl Config {
                 }
             }
         };
+        if let Err(error) = self.danmaku_update_policy.validate() {
+            errors.push(error);
+        }
         if !errors.is_empty() {
             bail!(errors.into_iter().map(|e| format!("- {}", e)).join("\n"));
         }
@@ -122,6 +132,7 @@ impl Default for Config {
             credential: Credential::default(),
             filter_option: FilterOption::default(),
             danmaku_option: DanmakuOption::default(),
+            danmaku_update_policy: DanmakuUpdatePolicy::default(),
             skip_option: SkipOption::default(),
             video_name: "{{title}}".to_owned(),
             page_name: "{{bvid}}".to_owned(),
@@ -134,6 +145,7 @@ impl Default for Config {
             upper_path: CONFIG_DIR.join("upper_face"),
             nfo_time_type: NFOTimeType::FavTime,
             concurrent_limit: ConcurrentLimit::default(),
+            download_chunk_size: default_download_chunk_size(),
             time_format: default_time_format(),
             cdn_sorting: false,
             try_upower_anyway: false,

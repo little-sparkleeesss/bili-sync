@@ -114,7 +114,7 @@ fn sqlite_path_from_url(url: &str) -> Option<&Path> {
 mod tests {
     use chrono::NaiveDateTime;
     use sea_orm::ActiveValue::Set;
-    use sea_orm::{ColumnTrait, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter};
+    use sea_orm::{ColumnTrait, EntityTrait, FromQueryResult, QueryFilter};
 
     use super::*;
     use crate::api::response::DayCountPair;
