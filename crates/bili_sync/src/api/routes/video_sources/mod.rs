@@ -397,12 +397,7 @@ pub async fn evaluate_video_source(
         .await?;
     let video_should_download_pairs = videos
         .into_iter()
-        .map(|(video, pages)| {
-            (
-                video.id,
-                rule.evaluate(&video, pages.iter().map(|p| p.duration as u32)),
-            )
-        })
+        .map(|(video, pages)| (video.id, rule.evaluate(&video, pages.iter().map(|p| p.duration as u32))))
         .collect::<Vec<(i32, bool)>>();
     let txn = db.begin().await?;
     for chunk in video_should_download_pairs.chunks(500) {
