@@ -1,11 +1,9 @@
 name: Build Main Binary
 
 on:
-  push:
-    branches:
-      - main
+  # fork 禁用 push 自动运行, 仅保留手动触发
+  workflow_dispatch:
 
 jobs:
   build-binary:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     uses: ./.github/workflows/build-binary.yaml
