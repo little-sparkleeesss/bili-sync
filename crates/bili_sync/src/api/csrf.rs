@@ -1,8 +1,29 @@
+use std::sync::LazyLock;
+
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderName, Method, Uri, header};
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 
 pub(crate) const CSRF_HEADER_NAME: &str = "x-requested-with";
 pub(crate) const CSRF_HEADER_VALUE: &str = "XMLHttpRequest";
+
+/// 进程级随机 CSWSH 令牌, 通过公开的 `GET /api/auth/status` 下发给同源前端
+///
+/// 跨站页面受同源策略限制无法读取该接口响应内容, 因此无法伪造携带有效令牌的 WebSocket 握手;
+/// 令牌本身不是访问凭证, 不替代反代鉴权或网络隔离
+static CSWSH_TOKEN: LazyLock<String> = LazyLock::new(|| BASE64_URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()));
+
+pub(crate) fn cswsh_token() -> &'static str {
+    &CSWSH_TOKEN
+}
+
+pub(crate) fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"))
+}
 
 /// 仅在关闭内置 Token 鉴权时执行的 CSRF / CSWSH 校验
 ///
@@ -32,6 +53,34 @@ pub(crate) fn check_disabled_auth(method: &Method, headers: &HeaderMap) -> Resul
 
 fn is_safe_method(method: &Method) -> bool {
     method == Method::GET || method == Method::HEAD || method == Method::OPTIONS
+}
+
+/// 关闭内置鉴权时的 WebSocket 握手 (CSWSH) 校验
+///
+/// Chromium 系浏览器在 WebSocket 握手上不发送 `Sec-Fetch-*` 头 (Chromium #40922285),
+/// 仅靠 Origin 与 Host 比对会在反代改写 Host, 省略端口或缺少 X-Forwarded-Host 时误杀同源页面.
+/// 因此优先放行携带有效 `csrf` 参数的同源 WebUI; 未携带有效参数的客户端
+/// (如外部脚本或未刷新的旧页面) 回退到 Fetch Metadata 与 Origin / Referer 检查.
+pub(crate) fn check_websocket(headers: &HeaderMap, query: Option<&str>) -> Result<(), &'static str> {
+    // Fetch Metadata 存在且明确为跨站/同站跨源时即使带令牌也拒绝
+    let same_origin_fetch = check_fetch_site(headers)?;
+
+    if let Some(query) = query
+        && let Ok(params) = serde_urlencoded::from_str::<Vec<(String, String)>>(query)
+        && params
+            .iter()
+            .any(|(k, v)| k == "csrf" && v.as_str() == CSWSH_TOKEN.as_str())
+    {
+        return Ok(());
+    }
+
+    if let Some(origin) = single_header(headers, &header::ORIGIN)? {
+        check_origin(origin, same_origin_fetch, headers)?;
+    } else if let Some(referer) = single_header(headers, &header::REFERER)? {
+        check_referer(referer, same_origin_fetch, headers)?;
+    }
+
+    Ok(())
 }
 
 fn single_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Result<Option<&'a str>, &'static str> {
@@ -412,5 +461,48 @@ mod tests {
     #[test]
     fn options_preflight_not_blocked_by_custom_header_requirement() {
         assert!(check_disabled_auth(&Method::OPTIONS, &HeaderMap::new()).is_ok());
+    }
+
+    #[test]
+    fn websocket_with_valid_csrf_token_survives_proxy_host_rewrite() {
+        let token = cswsh_token();
+        // Chrome WS 握手无 Sec-Fetch-Site; 反代改写 Host 且未传 X-Forwarded-Host, Origin 为外部域名
+        let chrome_ws = headers(&[("host", "127.0.0.1:12345"), ("origin", "https://bili.example.com")]);
+        assert!(check_websocket(&chrome_ws, None).is_err());
+        assert!(check_websocket(&chrome_ws, Some(&format!("csrf={token}"))).is_ok());
+        assert!(check_websocket(&chrome_ws, Some(&format!("foo=bar&csrf={token}"))).is_ok());
+
+        // 令牌错误时不放行跨源 Origin
+        assert!(check_websocket(&chrome_ws, Some("csrf=wrong-token")).is_err());
+
+        // Sec-Fetch-Site 明确为跨站 / 同站跨源时即使带正确令牌也拒绝
+        for site in ["cross-site", "same-site"] {
+            let cross_site = headers(&[
+                ("host", "127.0.0.1:12345"),
+                ("origin", "https://evil.example.com"),
+                ("sec-fetch-site", site),
+            ]);
+            assert!(check_websocket(&cross_site, Some(&format!("csrf={token}"))).is_err());
+        }
+
+        // 非浏览器脚本(无 Origin / Referer)不带令牌仍可握手
+        assert!(check_websocket(&HeaderMap::new(), None).is_ok());
+    }
+
+    #[test]
+    fn websocket_without_token_falls_back_to_origin_and_fetch_metadata() {
+        // Chrome 无 Sec-Fetch-Site, Origin 与 Host 一致时放行
+        let same_host = headers(&[("host", "bili.example.com"), ("origin", "https://bili.example.com")]);
+        assert!(check_websocket(&same_host, None).is_ok());
+
+        // 跨站 Origin 拒绝
+        let cross_origin = headers(&[("host", "bili.example.com"), ("origin", "https://evil.example.com")]);
+        assert!(check_websocket(&cross_origin, None).is_err());
+
+        // 普通请求仍要求非安全方法携带 X-Requested-With, WS 走独立分支不要求该头
+        assert!(is_websocket_upgrade(&headers(&[("upgrade", "websocket")])));
+        assert!(is_websocket_upgrade(&headers(&[("upgrade", "WebSocket")])));
+        assert!(!is_websocket_upgrade(&headers(&[("upgrade", "h2c")])));
+        assert!(!is_websocket_upgrade(&HeaderMap::new()));
     }
 }

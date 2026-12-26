@@ -242,4 +242,6 @@ pub struct FullSyncVideoSourceResponse {
 #[derive(Serialize)]
 pub struct AuthStatusResponse {
     pub auth_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub csrf_token: Option<String>,
 }

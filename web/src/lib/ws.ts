@@ -1,6 +1,6 @@
 import { toast } from 'svelte-sonner';
 import { get } from 'svelte/store';
-import { authEnabled, getStoredToken } from './stores/auth';
+import { authEnabled, getStoredToken, loadAuthStatus, wsCsrfToken } from './stores/auth';
 import type { SysInfo, TaskStatus } from './types';
 
 // 支持的事件类型
@@ -70,8 +70,17 @@ export class WebSocketManager {
 		if (this.connectionPromise) return this.connectionPromise;
 
 		const urlProtocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-		const url = `${urlProtocol}${window.location.host}/api/ws`;
+		let url = `${urlProtocol}${window.location.host}/api/ws`;
 		const token = get(authEnabled) ? getStoredToken() || '' : '';
+		// 内置鉴权开启但未保存 token 时不发起注定失败的握手, 避免无意义的 401 与重试报错
+		if (get(authEnabled) && !token) {
+			return Promise.resolve();
+		}
+		// 关闭内置鉴权时携带后端下发的 CSWSH 令牌, 避免浏览器 WS 握手缺少 Sec-Fetch-Site 时被反代改写 Host 误伤
+		const csrfToken = get(wsCsrfToken);
+		if (!get(authEnabled) && csrfToken) {
+			url += `?csrf=${encodeURIComponent(csrfToken)}`;
+		}
 
 		let socket: WebSocket;
 		try {
@@ -171,6 +180,8 @@ export class WebSocketManager {
 			await this.sendMessage({ subscribe: eventType });
 			return;
 		}
+		// 新订阅主动发起连接时重置重试预算, 定时器驱动的重试仍累计
+		this.reconnectAttempts = 0;
 		try {
 			await this.connect();
 		} catch {
@@ -185,6 +196,8 @@ export class WebSocketManager {
 		this.subscribedEvents.delete(eventType);
 		if (this.connected) {
 			await this.sendMessage({ unsubscribe: eventType });
+		} else if (this.subscribedEvents.size === 0) {
+			this.clearReconnectTimer();
 		}
 	}
 
@@ -206,6 +219,8 @@ export class WebSocketManager {
 	private scheduleReconnect(): void {
 		this.clearReconnectTimer();
 
+		if (this.subscribedEvents.size === 0) return;
+
 		if (this.reconnectAttempts >= this.maxReconnectAttempts) {
 			console.log('Max reconnect attempts reached');
 			return;
@@ -218,7 +233,18 @@ export class WebSocketManager {
 			this.reconnectTimer = null;
 			if (this.connected) return;
 			this.reconnectAttempts++;
-			this.connect().catch(() => {});
+			void (async () => {
+				// 关闭内置鉴权时, 后端重启会轮换 CSWSH 令牌, 重连前先刷新
+				if (!get(authEnabled)) {
+					try {
+						await loadAuthStatus();
+					} catch {
+						// 刷新失败时仍尝试连接
+					}
+				}
+				if (this.connected) return;
+				await this.connect().catch(() => {});
+			})();
 		}, delay);
 	}
 

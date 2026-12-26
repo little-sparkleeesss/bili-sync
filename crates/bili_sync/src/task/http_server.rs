@@ -39,7 +39,8 @@ pub async fn http_server(
             Ok(listener) => (bind_address, listener),
             Err(e) => {
                 let default_bind_address = default_bind_address();
-                if default_bind_address == bind_address {
+                // 关闭鉴权时回退到默认的 0.0.0.0 会把仅限回环的监听暴露到所有网卡, 必须直接失败
+                if ARGS.disable_auth || default_bind_address == bind_address {
                     return Err(e);
                 }
                 warn!(
