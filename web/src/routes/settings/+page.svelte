@@ -231,7 +231,7 @@
 
 	onMount(() => {
 		setBreadcrumb([{ label: '设置' }]);
-		frontendToken = api.getAuthToken() || '';
+		frontendToken = $authEnabled ? api.getAuthToken() || '' : '';
 		loadConfig();
 	});
 </script>
@@ -248,7 +248,7 @@
 				<h2 class="font-semibold">前端认证状态</h2>
 				<p class="text-muted-foreground text-sm">
 					{#if !$authEnabled}
-						内置鉴权已通过环境变量关闭 - 请确保前置反向代理已开启鉴权
+						内置鉴权已通过启动参数或环境变量关闭 - 请确保前置反向代理已开启鉴权
 					{:else}
 						{formData ? '已认证 - 可以正常加载数据' : '未认证 - 请输入 Token 进行鉴权'}
 					{/if}

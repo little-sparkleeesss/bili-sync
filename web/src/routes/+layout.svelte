@@ -12,15 +12,20 @@
 	import { ModeWatcher } from 'mode-watcher';
 
 	let authReady = false;
+	let checking = false;
 	let statusError = '';
 
 	async function syncAuthStatus() {
+		if (checking) return;
+		checking = true;
+		statusError = '';
 		try {
 			await loadAuthStatus();
 			authReady = true;
-			statusError = '';
 		} catch (error) {
 			statusError = error instanceof Error ? error.message : String(error);
+		} finally {
+			checking = false;
 		}
 	}
 
@@ -51,7 +56,9 @@
 			{:else if statusError}
 				<div class="flex flex-col items-center justify-center gap-4 py-16 text-center">
 					<p class="text-muted-foreground">获取后端鉴权状态失败: {statusError}</p>
-					<Button variant="outline" onclick={() => syncAuthStatus()}>重试</Button>
+					<Button variant="outline" disabled={checking} onclick={() => syncAuthStatus()}
+						>{checking ? '重试中...' : '重试'}</Button
+					>
 				</div>
 			{:else}
 				<div class="flex items-center justify-center py-16">
