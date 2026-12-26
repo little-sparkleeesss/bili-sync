@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use axum::extract::Extension;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use sea_orm::DatabaseConnection;
@@ -18,8 +20,12 @@ pub(super) fn router() -> Router {
 }
 
 /// 获取全局配置
-pub async fn get_config() -> Result<ApiResponse<Arc<Config>>, ApiError> {
-    Ok(ApiResponse::ok(VersionedConfig::get().snapshot()))
+pub async fn get_config() -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        ApiResponse::ok(VersionedConfig::get().snapshot()),
+    )
+        .into_response()
 }
 
 /// 更新全局配置
