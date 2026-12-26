@@ -238,3 +238,8 @@ pub struct FullSyncVideoSourceResponse {
     pub removed_count: usize,
     pub warnings: Option<Vec<String>>,
 }
+
+#[derive(Serialize)]
+pub struct AuthStatusResponse {
+    pub auth_enabled: bool,
+}

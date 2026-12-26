@@ -18,6 +18,7 @@
 	import api from '$lib/api';
 	import { toast } from 'svelte-sonner';
 	import { setBreadcrumb } from '$lib/stores/breadcrumb';
+	import { authEnabled } from '$lib/stores/auth';
 	import type { Config, ApiError, Notifier, Credential, DanmakuUpdateMilestone } from '$lib/types';
 
 	let frontendToken = ''; // 前端认证token
@@ -246,10 +247,19 @@
 			<div class="space-y-1">
 				<h2 class="font-semibold">前端认证状态</h2>
 				<p class="text-muted-foreground text-sm">
-					{formData ? '已认证 - 可以正常加载数据' : '未认证 - 请输入 Token 进行鉴权'}
+					{#if !$authEnabled}
+						内置鉴权已通过环境变量关闭 - 请确保前置反向代理已开启鉴权
+					{:else}
+						{formData ? '已认证 - 可以正常加载数据' : '未认证 - 请输入 Token 进行鉴权'}
+					{/if}
 				</p>
 			</div>
-			{#if !formData}
+			{#if !$authEnabled}
+				<div class="flex items-center gap-2">
+					<div class="h-2 w-2 rounded-full bg-emerald-500"></div>
+					<span class="text-sm text-emerald-600">内置 Token 鉴权已关闭</span>
+				</div>
+			{:else if !formData}
 				<div class="flex gap-3">
 					<PasswordInput bind:value={frontendToken} placeholder="输入认证Token" />
 					<Button onclick={authenticateFrontend} disabled={!frontendToken.trim()}>认证</Button>
@@ -368,7 +378,11 @@
 								bind:value={formData.auth_token}
 							/>
 							<p class="text-muted-foreground text-xs">
-								修改此Token后，前端需要使用新Token重新认证才能访问API
+								{#if $authEnabled}
+									修改此Token后，前端需要使用新Token重新认证才能访问API
+								{:else}
+									内置 Token 鉴权已关闭, 此 Token 当前不参与校验 (重新开启鉴权后生效)
+								{/if}
 							</p>
 						</div>
 					</div>
@@ -917,7 +931,14 @@
 	{:else}
 		<div class="flex items-center justify-center py-16">
 			<div class="space-y-4 text-center">
-				<p class="text-muted-foreground">请先进行前端认证以加载配置</p>
+				{#if !$authEnabled}
+					<p class="text-muted-foreground">加载配置失败, 请检查后端服务或反向代理连接</p>
+					<Button variant="outline" onclick={() => loadConfig().catch(() => {})}
+						>重新加载配置</Button
+					>
+				{:else}
+					<p class="text-muted-foreground">请先进行前端认证以加载配置</p>
+				{/if}
 			</div>
 		</div>
 	{/if}

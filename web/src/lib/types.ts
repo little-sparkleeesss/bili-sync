@@ -3,6 +3,10 @@ export interface ApiResponse<T> {
 	data: T;
 }
 
+export interface AuthStatusResponse {
+	auth_enabled: boolean;
+}
+
 export interface VideosRequest {
 	collection?: number;
 	favorite?: number;

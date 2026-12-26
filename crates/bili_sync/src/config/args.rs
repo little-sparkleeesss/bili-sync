@@ -18,6 +18,13 @@ pub struct Args {
     #[arg(short, long, env = "DISABLE_CREDENTIAL_REFRESH")]
     pub disable_credential_refresh: bool,
 
+    #[arg(
+        long,
+        env = "BILI_SYNC_DISABLE_AUTH",
+        help = "关闭内置 Token 鉴权, 仅在反向代理已提供鉴权时使用"
+    )]
+    pub disable_auth: bool,
+
     #[arg(short, long, env = "BILI_SYNC_CONFIG_DIR")]
     pub config_dir: Option<PathBuf>,
 

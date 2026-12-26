@@ -1,12 +1,32 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import '../app.css';
 	import AppSidebar from '$lib/components/app-sidebar.svelte';
 	import BreadCrumb from '$lib/components/bread-crumb.svelte';
+	import { Button } from '$lib/components/ui/button/index.js';
 	import { Separator } from '$lib/components/ui/separator/index.js';
 	import { breadcrumbStore } from '$lib/stores/breadcrumb';
 	import * as Sidebar from '$lib/components/ui/sidebar/index.js';
 	import { Toaster } from '$lib/components/ui/sonner/index.js';
+	import { loadAuthStatus } from '$lib/stores/auth';
 	import { ModeWatcher } from 'mode-watcher';
+
+	let authReady = false;
+	let statusError = '';
+
+	async function syncAuthStatus() {
+		try {
+			await loadAuthStatus();
+			authReady = true;
+			statusError = '';
+		} catch (error) {
+			statusError = error instanceof Error ? error.message : String(error);
+		}
+	}
+
+	onMount(() => {
+		syncAuthStatus();
+	});
 </script>
 
 <ModeWatcher disableHeadScriptInjection />
@@ -26,7 +46,20 @@
 			style="scrollbar-width: thin; scrollbar-gutter: stable !important;"
 			id="main"
 		>
-			<slot />
+			{#if authReady}
+				<slot />
+			{:else if statusError}
+				<div class="flex flex-col items-center justify-center gap-4 py-16 text-center">
+					<p class="text-muted-foreground">获取后端鉴权状态失败: {statusError}</p>
+					<Button variant="outline" onclick={() => syncAuthStatus()}>重试</Button>
+				</div>
+			{:else}
+				<div class="flex items-center justify-center py-16">
+					<div
+						class="border-primary h-6 w-6 animate-spin rounded-full border-2 border-t-transparent"
+					></div>
+				</div>
+			{/if}
 		</div>
 	</Sidebar.Inset>
 </Sidebar.Provider>
