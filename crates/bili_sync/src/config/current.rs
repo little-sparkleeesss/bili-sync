@@ -72,6 +72,9 @@ impl Config {
 
     pub fn check(&self) -> Result<()> {
         let mut errors = Vec::new();
+        if self.auth_token.trim().is_empty() || self.auth_token.trim() != self.auth_token {
+            errors.push("认证 Token 不能为空, 且首尾不能包含空白字符");
+        }
         if !self.upper_path.is_absolute() {
             errors.push("up 主头像保存的路径应为绝对路径");
         }
@@ -151,5 +154,31 @@ impl Default for Config {
             try_upower_anyway: false,
             version: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_token_must_not_be_blank_or_have_surrounding_whitespace() {
+        for bad in ["", "   ", " token", "token\n"] {
+            let config = Config {
+                auth_token: bad.to_owned(),
+                ..Config::default()
+            };
+            let err = config.check().unwrap_err().to_string();
+            assert!(err.contains("认证 Token 不能为空"), "token={bad:?}, err={err}");
+        }
+
+        let mut valid = Config::default();
+        assert!(!valid.check().unwrap_err().to_string().contains("认证 Token 不能为空"));
+        valid.credential.sessdata = "s".into();
+        valid.credential.bili_jct = "j".into();
+        valid.credential.buvid3 = "b".into();
+        valid.credential.dedeuserid = "d".into();
+        valid.credential.ac_time_value = "a".into();
+        assert!(valid.check().is_ok());
     }
 }

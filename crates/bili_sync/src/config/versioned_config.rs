@@ -6,7 +6,7 @@ use sea_orm::DatabaseConnection;
 use tokio::sync::{OnceCell, watch};
 
 use crate::bilibili::Credential;
-use crate::config::Config;
+use crate::config::{ARGS, Config};
 
 static VERSIONED_CONFIG: OnceCell<VersionedConfig> = OnceCell::const_new();
 
@@ -27,10 +27,16 @@ impl VersionedConfig {
                     Some(Err(e)) => bail!("解析数据库配置失败： {}", e),
                     None => {
                         let config = Config::default();
-                        warn!(
-                            "生成 auth_token：{}，可使用该 token 登录 web UI，该信息仅在首次运行时打印",
-                            config.auth_token
-                        );
+                        if ARGS.disable_auth {
+                            warn!(
+                                "已生成内置 auth_token, 但当前已关闭 Token 鉴权, 该 token 暂不参与校验, 不再输出明文"
+                            );
+                        } else {
+                            warn!(
+                                "生成 auth_token：{}，可使用该 token 登录 web UI，该信息仅在首次运行时打印",
+                                config.auth_token
+                            );
+                        }
                         config.save_to_database(connection).await?;
                         config
                     }

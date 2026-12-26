@@ -101,6 +101,10 @@ async fn run_without_token_auth(request: Request, next: Next) -> Response {
 }
 
 async fn run_with_token_auth(mut headers: HeaderMap, request: Request, next: Next, token: &str) -> Response {
+    // 空 token 无法通过正常请求头或子协议安全传递, 一律拒绝以避免未鉴权访问与前端锁死
+    if token.is_empty() {
+        return ApiResponse::<()>::unauthorized("auth token is empty").into_response();
+    }
     if headers
         .get("Authorization")
         .and_then(|v| v.to_str().ok())
@@ -274,6 +278,31 @@ mod tests {
                 assert!(json["data"].get("csrf_token").is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn empty_configured_token_is_rejected_even_with_empty_header() {
+        let app = Router::new().route("/test", get(ok_handler)).layer(middleware::from_fn(
+            |headers: HeaderMap, request: Request, next: Next| async move {
+                run_with_token_auth(headers, request, next, "").await
+            },
+        ));
+        assert_eq!(
+            request(&app, Method::GET, "/test", &[]).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(&app, Method::GET, "/test", &[("Authorization", "")])
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(&app, Method::GET, "/test", &[("Authorization", TEST_TOKEN)])
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
