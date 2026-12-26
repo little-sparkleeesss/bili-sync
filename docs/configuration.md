@@ -73,6 +73,14 @@ UP 主头像和信息的保存位置。对于使用 Emby、Jellyfin 媒体服务
 
 在修改该 Token 后需要对应修改前端保存的 Token，才能正常访问管理页面。
 
+外部脚本调用 API 时，将 Token 原样放入 `Authorization` 请求头（**不要**添加 `Bearer ` 前缀）：
+
+```bash
+curl -H 'Authorization: 你的token' http://127.0.0.1:12345/api/videos
+```
+
+如果希望交由前置反向代理统一鉴权，可以通过环境变量 `BILI_SYNC_DISABLE_AUTH=true` 关闭内置 Token 鉴权并重启程序。关闭后 WebUI 无需输入 Token 即可直接使用，但后端仍保留 CSRF 与跨站 WebSocket 防护。安全前提、反代配置要求和外部脚本调用方式请参考[命令行参数说明](./args.md)。
+
 ### 启动 CDN 排序
 
 程序为每条音视频流选择一个下载地址，默认使用 B 站返回的 `baseUrl`。
