@@ -4,6 +4,9 @@ import { writable } from 'svelte/store';
 // 内置 Token 鉴权状态, 启动时通过公开的 /api/auth/status 接口获取
 export const authEnabled = writable<boolean>(true);
 
+// 关闭内置鉴权时后端下发的 WebSocket CSWSH 令牌
+export const wsCsrfToken = writable<string | null>(null);
+
 const AUTH_TOKEN_KEY = 'authToken';
 
 export function getStoredToken(): string | null {
@@ -33,4 +36,5 @@ export async function loadAuthStatus(): Promise<void> {
 		throw new Error('无效的鉴权状态响应');
 	}
 	authEnabled.set(enabled);
+	wsCsrfToken.set(enabled ? null : body.data?.csrf_token || null);
 }

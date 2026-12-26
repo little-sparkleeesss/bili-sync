@@ -1,5 +1,5 @@
 use axum::extract::Request;
-use axum::http::{HeaderMap, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -49,9 +49,13 @@ fn nest_api(protected: Router, disable_auth: bool) -> Router {
 
 async fn get_auth_status(disable_auth: bool) -> impl IntoResponse {
     (
-        [(header::CACHE_CONTROL, "no-store")],
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
         ApiResponse::ok(AuthStatusResponse {
             auth_enabled: !disable_auth,
+            csrf_token: disable_auth.then(|| csrf::cswsh_token().to_owned()),
         }),
     )
 }
@@ -67,10 +71,33 @@ pub async fn auth(headers: HeaderMap, request: Request, next: Next) -> Response 
 }
 
 async fn run_without_token_auth(request: Request, next: Next) -> Response {
-    if let Err(message) = csrf::check_disabled_auth(request.method(), request.headers()) {
+    let check_result = if csrf::is_websocket_upgrade(request.headers()) {
+        csrf::check_websocket(request.headers(), request.uri().query())
+    } else {
+        csrf::check_disabled_auth(request.method(), request.headers())
+    };
+    if let Err(message) = check_result {
         return ApiResponse::<()>::forbidden(message).into_response();
     }
-    next.run(request).await
+
+    // 兼容旧前端或外部脚本仍携带的 WebSocket 子协议: 不用于鉴权, 但握手成功时回显首个子协议,
+    // 避免浏览器因客户端提供了非空子协议而服务端未回显而拒绝握手
+    let ws_protocol = request
+        .headers()
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| HeaderValue::from_str(s).ok());
+
+    let mut resp = next.run(request).await;
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS
+        && let Some(protocol) = ws_protocol
+    {
+        resp.headers_mut().insert(header::SEC_WEBSOCKET_PROTOCOL, protocol);
+    }
+    resp
 }
 
 async fn run_with_token_auth(mut headers: HeaderMap, request: Request, next: Next, token: &str) -> Response {
@@ -184,8 +211,12 @@ mod tests {
     }
 
     async fn upgrade_request(addr: SocketAddr, extra_headers: &str) -> UpgradeReply {
+        upgrade_request_path(addr, "/api/ws-test", extra_headers).await
+    }
+
+    async fn upgrade_request_path(addr: SocketAddr, path: &str, extra_headers: &str) -> UpgradeReply {
         let raw = format!(
-            "GET /api/ws-test HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{extra_headers}\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{extra_headers}\r\n"
         );
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream.write_all(raw.as_bytes()).await.unwrap();
@@ -225,11 +256,23 @@ mod tests {
                 reply.headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
                 Some("no-store")
             );
+            assert_eq!(
+                reply
+                    .headers
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
             assert!(!reply.body.contains("auth_token"));
             assert!(!reply.body.contains("credential"));
             let json = reply.json();
             assert_eq!(json["status_code"], 200);
             assert_eq!(json["data"]["auth_enabled"], !disable_auth);
+            if disable_auth {
+                assert_eq!(json["data"]["csrf_token"], csrf::cswsh_token());
+            } else {
+                assert!(json["data"].get("csrf_token").is_none());
+            }
         }
     }
 
@@ -350,6 +393,49 @@ mod tests {
         )
         .await;
         assert_eq!(reply.status, 101, "{}", reply.headers_lower);
+
+        // 客户端携带旧子协议时握手成功需回显首个子协议, 拒绝时不得回显
+        let reply = upgrade_request(
+            addr,
+            &format!("Origin: http://{addr}\r\nSec-WebSocket-Protocol: d3Jvbmc, c2Vjb25k\r\n"),
+        )
+        .await;
+        assert_eq!(reply.status, 101, "{}", reply.headers_lower);
+        assert!(
+            reply.headers_lower.contains("sec-websocket-protocol: d3jvbmc"),
+            "{}",
+            reply.headers_lower
+        );
+
+        let reply = upgrade_request(
+            addr,
+            "Origin: https://evil.example.com\r\nSec-WebSocket-Protocol: d3Jvbmc\r\n",
+        )
+        .await;
+        assert_eq!(reply.status, 403);
+        assert!(!reply.headers_lower.contains("sec-websocket-protocol:"));
+
+        // 模拟 Chrome WS 握手(无 Sec-Fetch-Site): 反代改写 Host 导致 Origin 不匹配时,
+        // 携带 /api/auth/status 下发的 csrf 令牌可正常握手, 未带令牌仍按 Origin 拒绝
+        let chrome_no_token = upgrade_request(addr, "Origin: https://bili.example.com\r\n").await;
+        assert_eq!(chrome_no_token.status, 403, "{}", chrome_no_token.headers_lower);
+
+        let token = csrf::cswsh_token();
+        let chrome_with_token = upgrade_request_path(
+            addr,
+            &format!("/api/ws-test?csrf={token}"),
+            "Origin: https://bili.example.com\r\n",
+        )
+        .await;
+        assert_eq!(chrome_with_token.status, 101, "{}", chrome_with_token.headers_lower);
+
+        let cross_site_with_token = upgrade_request_path(
+            addr,
+            &format!("/api/ws-test?csrf={token}"),
+            "Origin: https://evil.example.com\r\nSec-Fetch-Site: cross-site\r\n",
+        )
+        .await;
+        assert_eq!(cross_site_with_token.status, 403);
 
         let reply = upgrade_request(
             addr,

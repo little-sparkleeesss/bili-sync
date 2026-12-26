@@ -1,6 +1,6 @@
 import { toast } from 'svelte-sonner';
 import { get } from 'svelte/store';
-import { authEnabled, getStoredToken } from './stores/auth';
+import { authEnabled, getStoredToken, loadAuthStatus, wsCsrfToken } from './stores/auth';
 import type { SysInfo, TaskStatus } from './types';
 
 // 支持的事件类型
@@ -70,8 +70,13 @@ export class WebSocketManager {
 		if (this.connectionPromise) return this.connectionPromise;
 
 		const urlProtocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-		const url = `${urlProtocol}${window.location.host}/api/ws`;
+		let url = `${urlProtocol}${window.location.host}/api/ws`;
 		const token = get(authEnabled) ? getStoredToken() || '' : '';
+		// 关闭内置鉴权时携带后端下发的 CSWSH 令牌, 避免浏览器 WS 握手缺少 Sec-Fetch-Site 时被反代改写 Host 误伤
+		const csrfToken = get(wsCsrfToken);
+		if (!get(authEnabled) && csrfToken) {
+			url += `?csrf=${encodeURIComponent(csrfToken)}`;
+		}
 
 		let socket: WebSocket;
 		try {
@@ -218,7 +223,18 @@ export class WebSocketManager {
 			this.reconnectTimer = null;
 			if (this.connected) return;
 			this.reconnectAttempts++;
-			this.connect().catch(() => {});
+			void (async () => {
+				// 关闭内置鉴权时, 后端重启会轮换 CSWSH 令牌, 重连前先刷新
+				if (!get(authEnabled)) {
+					try {
+						await loadAuthStatus();
+					} catch {
+						// 刷新失败时仍尝试连接
+					}
+				}
+				if (this.connected) return;
+				await this.connect().catch(() => {});
+			})();
 		}, delay);
 	}
 

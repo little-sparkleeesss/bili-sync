@@ -5,6 +5,7 @@ export interface ApiResponse<T> {
 
 export interface AuthStatusResponse {
 	auth_enabled: boolean;
+	csrf_token?: string;
 }
 
 export interface VideosRequest {
