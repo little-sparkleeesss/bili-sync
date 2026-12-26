@@ -13,7 +13,7 @@ use sea_orm::DatabaseConnection;
 
 use crate::api::{LogHelper, router};
 use crate::bilibili::BiliClient;
-use crate::config::{VersionedConfig, default_bind_address};
+use crate::config::{ARGS, VersionedConfig, default_bind_address};
 
 #[derive(RustEmbed)]
 #[preserve_source = false]
@@ -54,6 +54,9 @@ pub async fn http_server(
         }
     };
     info!("开始运行管理页：http://{}", bind_address);
+    if ARGS.disable_auth {
+        warn!("已通过启动参数或环境变量关闭内置 Token 鉴权: 请确认前置反向代理已开启鉴权, 且本服务端口未直接对外暴露");
+    }
     Ok(axum::serve(listener, ServiceExt::<Request>::into_make_service(app)).await?)
 }
 
