@@ -1,3 +1,5 @@
+import { get } from 'svelte/store';
+import { authEnabled, getStoredToken, setStoredToken } from './stores/auth';
 import type {
 	ApiError,
 	ApiResponse,
@@ -46,33 +48,24 @@ class ApiClient {
 	constructor(baseURL: string = API_BASE_URL) {
 		this.baseURL = baseURL;
 		this.defaultHeaders = {
-			'Content-Type': 'application/json'
+			'Content-Type': 'application/json',
+			'X-Requested-With': 'XMLHttpRequest'
 		};
-		const token = localStorage.getItem('authToken');
-		if (token) {
-			this.defaultHeaders['Authorization'] = token;
-		}
 	}
 
 	// 设置认证 token
 	setAuthToken(token?: string) {
-		if (token) {
-			this.defaultHeaders['Authorization'] = token;
-			localStorage.setItem('authToken', token);
-		} else {
-			delete this.defaultHeaders['Authorization'];
-			localStorage.removeItem('authToken');
-		}
+		setStoredToken(token);
+		wsManager.reconnect();
 	}
 
 	getAuthToken(): string | null {
-		return this.defaultHeaders['Authorization'] || localStorage.getItem('authToken');
+		return getStoredToken();
 	}
 
 	// 清除认证 token
 	clearAuthToken() {
-		delete this.defaultHeaders['Authorization'];
-		localStorage.removeItem('authToken');
+		setStoredToken(undefined);
 		// 断开 WebSocket 连接，因为 token 已经无效
 		wsManager.disconnect();
 	}
@@ -99,9 +92,18 @@ class ApiClient {
 			}
 		}
 
+		const headers: Record<string, string> = { ...this.defaultHeaders };
+		// 关闭内置鉴权时不附加 Authorization, 避免覆盖反代 Basic Auth 凭据
+		if (get(authEnabled)) {
+			const token = this.getAuthToken();
+			if (token) {
+				headers['Authorization'] = token;
+			}
+		}
+
 		const config: RequestInit = {
 			method,
-			headers: this.defaultHeaders
+			headers
 		};
 
 		if (body && method !== 'GET') {

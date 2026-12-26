@@ -1,5 +1,6 @@
 import { toast } from 'svelte-sonner';
-import api from './api';
+import { get } from 'svelte/store';
+import { authEnabled, getStoredToken } from './stores/auth';
 import type { SysInfo, TaskStatus } from './types';
 
 // 支持的事件类型
@@ -27,6 +28,16 @@ type LogsCallback = (data: string) => void;
 type TasksCallback = (data: TaskStatus) => void;
 type SysInfoCallback = (data: SysInfo) => void;
 
+// 与后端 token.as_bytes() 比对, 使用 UTF-8 字节做 base64URL no padding 编码
+function encodeToken(token: string): string {
+	const bytes = new TextEncoder().encode(token);
+	let binary = '';
+	for (const byte of bytes) {
+		binary += String.fromCharCode(byte);
+	}
+	return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 export class WebSocketManager {
 	private static instance: WebSocketManager;
 	private socket: WebSocket | null = null;
@@ -42,6 +53,7 @@ export class WebSocketManager {
 
 	private subscribedEvents: Set<EventType> = new Set();
 	private connectionPromise: Promise<void> | null = null;
+	private pendingReject: ((reason: Error) => void) | null = null;
 
 	private constructor() {}
 
@@ -57,48 +69,57 @@ export class WebSocketManager {
 		if (this.connected) return Promise.resolve();
 		if (this.connectionPromise) return this.connectionPromise;
 
-		this.connectionPromise = new Promise((resolve, reject) => {
-			const token = api.getAuthToken() || '';
+		const urlProtocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+		const url = `${urlProtocol}${window.location.host}/api/ws`;
+		const token = get(authEnabled) ? getStoredToken() || '' : '';
 
-			try {
-				const protocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-				// 使用 base64URL no padding 编码 token 以避免特殊字符问题
-				this.socket = new WebSocket(
-					`${protocol}${window.location.host}/api/ws`,
-					btoa(token).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-				);
-				this.socket.onopen = () => {
-					this.connected = true;
-					this.reconnectAttempts = 0;
-					this.connectionPromise = null;
-					this.resubscribeEvents();
-					resolve();
-				};
+		let socket: WebSocket;
+		try {
+			// 关闭鉴权或无 token 时不传子协议, 避免空子协议导致构造函数抛错
+			socket = token ? new WebSocket(url, encodeToken(token)) : new WebSocket(url);
+		} catch (error) {
+			console.error('Failed to create WebSocket:', error);
+			toast.error('创建 WebSocket 连接失败，请检查网络或稍后重试');
+			this.scheduleReconnect();
+			return Promise.reject(error);
+		}
+		this.socket = socket;
 
-				this.socket.onmessage = this.handleMessage.bind(this);
-
-				this.socket.onclose = () => {
-					this.connected = false;
-					this.connectionPromise = null;
-					this.scheduleReconnect();
-				};
-
-				this.socket.onerror = (error) => {
-					console.error('WebSocket error:', error);
-					this.connectionPromise = null;
-					reject(error);
-					toast.error('WebSocket 连接发生错误，请检查网络或稍后重试');
-				};
-			} catch (error) {
+		const connection = new Promise<void>((resolve, reject) => {
+			this.pendingReject = reject;
+			socket.onopen = () => {
+				if (this.socket !== socket) return;
+				this.pendingReject = null;
 				this.connectionPromise = null;
-				reject(error);
-				console.error('Failed to create WebSocket:', error);
-				toast.error('创建 WebSocket 连接失败，请检查网络或稍后重试');
-				this.scheduleReconnect();
-			}
-		});
+				this.connected = true;
+				this.reconnectAttempts = 0;
+				this.clearReconnectTimer();
+				this.resubscribeEvents();
+				resolve();
+			};
 
-		return this.connectionPromise;
+			socket.onmessage = this.handleMessage.bind(this);
+
+			socket.onclose = () => {
+				if (this.socket !== socket) return;
+				this.pendingReject?.(new Error('WebSocket closed before open'));
+				this.pendingReject = null;
+				this.connectionPromise = null;
+				this.connected = false;
+				this.scheduleReconnect();
+			};
+
+			socket.onerror = (error) => {
+				if (this.socket !== socket) return;
+				this.pendingReject?.(new Error('WebSocket error'));
+				this.pendingReject = null;
+				this.connectionPromise = null;
+				console.error('WebSocket error:', error);
+				toast.error('WebSocket 连接发生错误，请检查网络或稍后重试');
+			};
+		});
+		this.connectionPromise = connection;
+		return connection;
 	}
 
 	private handleMessage(event: MessageEvent): void {
@@ -122,11 +143,17 @@ export class WebSocketManager {
 
 	private async sendMessage(message: ClientEvent): Promise<void> {
 		if (!this.connected) {
-			await this.connect();
+			try {
+				await this.connect();
+			} catch {
+				return;
+			}
 		}
 
+		if (!this.connected || !this.socket) return;
+
 		try {
-			this.socket!.send(JSON.stringify(message));
+			this.socket.send(JSON.stringify(message));
 		} catch (error) {
 			console.error('Failed to send message:', error);
 			toast.error('发送 WebSocket 消息失败', {
@@ -138,16 +165,27 @@ export class WebSocketManager {
 	private async subscribe(eventType: EventType): Promise<void> {
 		if (this.subscribedEvents.has(eventType)) return;
 
-		await this.sendMessage({ subscribe: eventType });
+		// 先记录订阅, 连接成功 onopen 时统一补发
 		this.subscribedEvents.add(eventType);
+		if (this.connected) {
+			await this.sendMessage({ subscribe: eventType });
+			return;
+		}
+		try {
+			await this.connect();
+		} catch {
+			// 连接失败时保留订阅记录, 后续重连成功后补发
+		}
 	}
 
 	// 取消订阅事件
 	private async unsubscribe(eventType: EventType): Promise<void> {
 		if (!this.subscribedEvents.has(eventType)) return;
 
-		await this.sendMessage({ unsubscribe: eventType });
 		this.subscribedEvents.delete(eventType);
+		if (this.connected) {
+			await this.sendMessage({ unsubscribe: eventType });
+		}
 	}
 
 	private async resubscribeEvents(): Promise<void> {
@@ -158,10 +196,15 @@ export class WebSocketManager {
 		);
 	}
 
-	private scheduleReconnect(): void {
+	private clearReconnectTimer(): void {
 		if (this.reconnectTimer !== null) {
 			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
 		}
+	}
+
+	private scheduleReconnect(): void {
+		this.clearReconnectTimer();
 
 		if (this.reconnectAttempts >= this.maxReconnectAttempts) {
 			console.log('Max reconnect attempts reached');
@@ -172,8 +215,10 @@ export class WebSocketManager {
 		console.log(`Scheduling reconnect in ${delay}ms`);
 
 		this.reconnectTimer = setTimeout(() => {
+			this.reconnectTimer = null;
+			if (this.connected) return;
 			this.reconnectAttempts++;
-			this.connect();
+			this.connect().catch(() => {});
 		}, delay);
 	}
 
@@ -253,20 +298,37 @@ export class WebSocketManager {
 		});
 	}
 
-	public disconnect(): void {
-		if (this.socket) {
-			this.socket.close();
-			this.socket = null;
+	// 鉴权模式或 token 变化后重建连接, 保留现有订阅和回调
+	public reconnect(): void {
+		this.closeSocket();
+		this.reconnectAttempts = 0;
+		if (this.subscribedEvents.size > 0) {
+			this.connect().catch(() => {});
 		}
+	}
 
-		if (this.reconnectTimer !== null) {
-			clearTimeout(this.reconnectTimer);
-			this.reconnectTimer = null;
+	private closeSocket(): void {
+		this.clearReconnectTimer();
+		this.pendingReject?.(new Error('WebSocket connection closed'));
+		this.pendingReject = null;
+
+		if (this.socket) {
+			const socket = this.socket;
+			this.socket = null;
+			socket.onopen = null;
+			socket.onmessage = null;
+			socket.onclose = null;
+			socket.onerror = null;
+			socket.close();
 		}
 
 		this.connected = false;
 		this.connectionPromise = null;
-		this.subscribedEvents.clear();
+	}
+
+	public disconnect(): void {
+		this.closeSocket();
+		this.reconnectAttempts = 0;
 	}
 }
 
