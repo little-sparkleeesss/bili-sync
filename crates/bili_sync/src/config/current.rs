@@ -12,7 +12,7 @@ use crate::bilibili::{Credential, DanmakuOption, FilterOption};
 use crate::config::args::ARGS;
 use crate::config::default::{
     default_auth_token, default_bind_address, default_collection_path, default_download_chunk_size,
-    default_favorite_path, default_submission_path, default_time_format,
+    default_favorite_path, default_manga_path, default_submission_path, default_time_format,
 };
 use crate::config::item::{ConcurrentLimit, DanmakuUpdatePolicy, NFOTimeType, SkipOption, Trigger};
 use crate::notifier::Notifier;
@@ -48,6 +48,8 @@ pub struct Config {
     pub collection_default_path: String,
     #[serde(default = "default_submission_path")]
     pub submission_default_path: String,
+    #[serde(default = "default_manga_path")]
+    pub manga_default_path: String,
     pub interval: Trigger,
     pub upper_path: PathBuf,
     pub nfo_time_type: NFOTimeType,
@@ -144,6 +146,7 @@ impl Default for Config {
             favorite_default_path: default_favorite_path(),
             collection_default_path: default_collection_path(),
             submission_default_path: default_submission_path(),
+            manga_default_path: default_manga_path(),
             interval: Trigger::default(),
             upper_path: CONFIG_DIR.join("upper_face"),
             nfo_time_type: NFOTimeType::FavTime,
