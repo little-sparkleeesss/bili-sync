@@ -13,7 +13,10 @@ use crate::config::{RateLimit, VersionedCache};
 
 // 一个对 reqwest::Client 的简单封装，用于 Bilibili 请求
 #[derive(Clone)]
-pub struct Client(reqwest::Client);
+pub struct Client {
+    api: reqwest::Client,
+    media: reqwest::Client,
+}
 
 impl Client {
     pub fn new() -> Self {
@@ -34,21 +37,29 @@ impl Client {
             header::REFERER,
             header::HeaderValue::from_static("https://www.bilibili.com/"),
         );
-        Self(
-            reqwest::Client::builder()
-                .default_headers(headers)
-                .referer(false)
-                .gzip(true)
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .read_timeout(std::time::Duration::from_secs(10))
-                .build()
-                .expect("failed to build reqwest client"),
-        )
+        let api = reqwest::Client::builder()
+            .default_headers(headers.clone())
+            .referer(false)
+            .gzip(true)
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(10))
+            .build()
+            .expect("failed to build reqwest client");
+        // 媒体下载（如漫画原图）可能较慢，使用更宽松的读取超时，避免正常下载被误判失败
+        let media = reqwest::Client::builder()
+            .default_headers(headers)
+            .referer(false)
+            .gzip(true)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(90))
+            .build()
+            .expect("failed to build reqwest media client");
+        Self { api, media }
     }
 
     // a wrapper of reqwest::Client::request to add credential to the request
     pub fn request(&self, method: Method, url: &str, credential: Option<&Credential>) -> reqwest::RequestBuilder {
-        let mut req = self.0.request(method, url);
+        let mut req = self.api.request(method, url);
         // 如果有 credential，会将其转换成 cookie 添加到请求的 header 中
         if let Some(credential) = credential {
             req = req.header(
@@ -60,6 +71,11 @@ impl Client {
             );
         }
         req
+    }
+
+    /// 媒体下载专用客户端（更长的读取超时），不会额外附带鉴权 Cookie
+    pub fn media_client(&self) -> &reqwest::Client {
+        &self.media
     }
 }
 
@@ -117,6 +133,12 @@ impl BiliClient {
 
     /// 获取一个预构建的请求，通过该方法获取请求时会检查并等待速率限制
     pub async fn request(&self, method: Method, url: &str, credential: &Credential) -> reqwest::RequestBuilder {
+        self.wait_rate_limit().await;
+        self.client.request(method, url, Some(credential))
+    }
+
+    /// 只等待一次速率限制令牌，不发起请求（供无法经过 reqwest 的调用方共享同一限流器）
+    pub async fn wait_rate_limit(&self) {
         match &self.limiter {
             Limiter::Latest(inner) => {
                 if let Some(limiter) = inner.read().as_ref() {
@@ -129,7 +151,6 @@ impl BiliClient {
                 }
             }
         }
-        self.client.request(method, url, Some(credential))
     }
 
     /// 检查并刷新 Credential，不需要刷新返回 Ok(None)，需要刷新返回 Ok(Some(new_credential))
@@ -146,6 +167,11 @@ impl BiliClient {
     }
 
     pub fn inner_client(&self) -> &reqwest::Client {
-        &self.client.0
+        &self.client.api
+    }
+
+    /// 媒体下载专用客户端（更长的读取超时）
+    pub fn media_client(&self) -> &reqwest::Client {
+        self.client.media_client()
     }
 }
