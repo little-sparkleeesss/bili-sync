@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
@@ -7,12 +7,16 @@ use bili_sync_entity::upper_vec::Upper;
 use bili_sync_entity::*;
 use futures::stream::{self, FuturesUnordered};
 use futures::{Stream, StreamExt, TryStreamExt};
+use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Alias, ExprTrait, Func};
 use sea_orm::{IntoSimpleExpr, TransactionTrait};
 use tokio::fs;
 
-use crate::adapter::{VideoSource, VideoSourceEnum};
+use crate::adapter::{VideoSource, VideoSourceEnum, manga_first_scan_and_latest, manga_incremental_ep_ids};
+use crate::bilibili::manga::{
+    MAX_PAGES_PER_CHAPTER, MangaComic, MangaContext, comic_into_video_stream, fetch_comic_detail,
+};
 use crate::bilibili::{BiliClient, BiliError, Dimension, PageInfo, Video, VideoInfo};
 use crate::config::{ARGS, Config, PathSafeTemplate};
 use crate::downloader::Downloader;
@@ -49,6 +53,9 @@ pub async fn process_video_source(
 ) -> Result<()> {
     // 预创建视频源目录，提前检测目录是否可写
     video_source.create_dir_all().await?;
+    if let VideoSourceEnum::Manga(manga_source) = video_source {
+        return process_manga_source(manga_source, bili_client, connection, template, config).await;
+    }
     // 从参数中获取视频列表的 Model 与视频流
     let (video_source, video_streams) = video_source
         .refresh(bili_client, &config.credential, connection)
@@ -381,6 +388,9 @@ pub async fn download_video_pages(
     upper_uids: Vec<i64>,
     cx: DownloadContext<'_>,
 ) -> Result<video::Model> {
+    if matches!(cx.video_source, VideoSourceEnum::Manga(_)) {
+        return crate::manga_download::download_manga_chapter(video_model, page_models, cx).await;
+    }
     let mut status = VideoStatus::from(video_model.download_status);
     let separate_status = status.should_run();
     // 未记录路径时填充，已经填充过路径时使用现有的
@@ -892,4 +902,439 @@ async fn generate_nfo(nfo: NFO<'_>, nfo_path: PathBuf) -> Result<()> {
     }
     fs::write(nfo_path, nfo.generate_nfo().await?.as_bytes()).await?;
     Ok(())
+}
+
+/// 处理单个漫画源的一轮同步:
+/// 拉取一次作品详情 -> 同步已有章节元数据与锁定状态 -> 按 pubtime 增量收录新章节
+/// -> 纯本地填充分页 -> 下载待处理章节.
+async fn process_manga_source(
+    mut manga_source: manga::Model,
+    bili_client: &BiliClient,
+    connection: &DatabaseConnection,
+    template: &handlebars::Handlebars<'_>,
+    config: &Config,
+) -> Result<()> {
+    let manga_context = MangaContext::new(bili_client, &config.credential);
+    // fail-closed: 详情拉取失败直接返回 Err, 不做任何元数据修改或下载
+    let comic = fetch_comic_detail(&manga_source.comic_id.to_string(), &manga_context).await?;
+    // 必须在 refresh_video_source 插入新章节之前查询首次扫描标记与 latest_row_at
+    let (is_first_scan, latest_row_at) = manga_first_scan_and_latest(&manga_source, connection).await?;
+    crate::adapter::refresh_manga_metadata(&mut manga_source, &comic, connection).await?;
+
+    let video_source = VideoSourceEnum::Manga(manga_source);
+    let filter_ep_ids = manga_incremental_ep_ids(&comic, is_first_scan, latest_row_at);
+    let video_stream = comic_into_video_stream(comic.clone(), Some(filter_ep_ids));
+    refresh_video_source(&video_source, video_stream, connection).await?;
+
+    video_source.log_fetch_video_start();
+    fill_manga_videos(&video_source, &comic, connection).await?;
+    video_source.log_fetch_video_end();
+
+    if ARGS.scan_only {
+        warn!("已开启仅扫描模式，跳过视频下载..");
+        return Ok(());
+    }
+    let download_notify_info = download_unprocessed_videos(
+        bili_client,
+        &video_source,
+        connection,
+        template,
+        config,
+        &HashSet::new(),
+    )
+    .await?;
+    if download_notify_info.should_notify() {
+        notify(config, bili_client, download_notify_info);
+    }
+    Ok(())
+}
+
+/// 用作品详情中的 image_count 在本地为未填充章节填充分页, 不发起任何网络请求, 也不执行规则过滤.
+async fn fill_manga_videos(
+    video_source: &VideoSourceEnum,
+    comic: &MangaComic,
+    connection: &DatabaseConnection,
+) -> Result<()> {
+    let VideoSourceEnum::Manga(manga_source) = video_source else {
+        return Ok(());
+    };
+    let videos_model = filter_unfilled_videos(video_source.filter_expr(), connection).await?;
+    if videos_model.is_empty() {
+        return Ok(());
+    }
+    let episodes = comic
+        .episodes
+        .iter()
+        .map(|episode| (episode.ep_id.as_str(), episode))
+        .collect::<HashMap<_, _>>();
+
+    for video_model in videos_model {
+        if video_model.is_locked {
+            continue;
+        }
+        let Some(episode) = episodes.get(video_model.bvid.as_str()) else {
+            warn!(
+                "漫画章节「{}」({}) 未在作品详情中找到, 保留未填充状态等待下轮重试",
+                video_model.name, video_model.bvid
+            );
+            continue;
+        };
+        if episode.is_locked {
+            continue;
+        }
+        // 详情页数为 0 时先按 1 页临时填充, 由下载阶段 reconcile_pages 按真实页数校正
+        let page_count = episode.image_count.clamp(1, MAX_PAGES_PER_CHAPTER);
+        let chapter_label = format!("{} ({})", video_model.name, video_model.bvid);
+        if let Err(error) = process_manga_video(video_model, page_count, connection, manga_source).await {
+            error!("填充漫画章节「{}」分页失败: {:#}", chapter_label, error);
+        }
+    }
+    Ok(())
+}
+
+/// 在单个事务内插入分页行并规范化漫画章节的 single_page / tags / should_download / download_status.
+async fn process_manga_video(
+    video_model: video::Model,
+    page_count: u32,
+    connection: &DatabaseConnection,
+    manga_source: &manga::Model,
+) -> Result<()> {
+    let page_count = page_count.clamp(1, MAX_PAGES_PER_CHAPTER);
+    let txn = connection.begin().await?;
+
+    let existing = page::Entity::find()
+        .filter(page::Column::VideoId.eq(video_model.id))
+        .count(&txn)
+        .await?;
+    if existing == 0 {
+        let page_models = (1..=page_count as i32)
+            .map(|pid| page::ActiveModel {
+                video_id: Set(video_model.id),
+                cid: Set(pid as i64),
+                pid: Set(pid),
+                name: Set(format!("第{}页", pid)),
+                duration: Set(0),
+                download_status: Set(0),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        page::Entity::insert_many(page_models).exec(&txn).await?;
+    }
+
+    let status = VideoStatus::from(video_model.download_status);
+    let download_status =
+        if !status.get_completed() && status.should_run()[crate::manga_download::CHAPTER_SUBTASK_OFFSET] {
+            let old_subtask4 = <[u32; 5]>::from(status)[crate::manga_download::CHAPTER_SUBTASK_OFFSET];
+            i64::from(VideoStatus::from([
+                STATUS_OK,
+                STATUS_OK,
+                STATUS_OK,
+                STATUS_OK,
+                old_subtask4,
+            ]))
+        } else {
+            video_model.download_status
+        };
+
+    video::ActiveModel {
+        id: Unchanged(video_model.id),
+        manga_id: Set(Some(manga_source.id)),
+        single_page: Set(Some(page_count <= 1)),
+        tags: Set(Some(Vec::<String>::new().into())),
+        should_download: Set(!video_model.is_locked),
+        download_status: Set(download_status),
+        ..Default::default()
+    }
+    .update(&txn)
+    .await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeZone, Utc};
+    use sea_orm::QueryOrder;
+
+    use super::*;
+    use crate::bilibili::manga::MangaEpisode;
+    use crate::database::{database_url, setup_database};
+    use crate::utils::model::create_videos;
+
+    fn manga_video_info(ep: &MangaEpisode, comic_title: &str, comic_cover: &str) -> VideoInfo {
+        let (share_copy, episode_number) = crate::bilibili::manga::episode_share_copy(comic_title, ep);
+        VideoInfo::Manga {
+            __marker: (),
+            title: comic_title.to_string(),
+            bvid: ep.ep_id.clone(),
+            cover: if !ep.cover.is_empty() {
+                ep.cover.clone()
+            } else {
+                comic_cover.to_string()
+            },
+            intro: String::new(),
+            pubtime: ep.pubtime,
+            show_title: Some(ep.title.clone()),
+            episode_number,
+            share_copy: Some(share_copy),
+            author: Some("作者".to_string()),
+            is_locked: ep.is_locked,
+        }
+    }
+
+    async fn setup_temp_db(test_name: &str) -> (PathBuf, DatabaseConnection) {
+        let dir = std::env::temp_dir().join(format!(
+            "bili-sync-workflow-{test_name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let connection = setup_database(&database_url(&dir.join("test.sqlite"))).await.unwrap();
+        (dir, connection)
+    }
+
+    async fn setup_manga_source(connection: &DatabaseConnection, latest_row_at: chrono::NaiveDateTime) -> manga::Model {
+        let result = manga::Entity::insert(manga::ActiveModel {
+            comic_id: Set(25969),
+            name: Set("测试漫画".to_string()),
+            path: Set("/tmp/bili-sync-manga-test".to_string()),
+            latest_row_at: Set(latest_row_at),
+            enabled: Set(true),
+            ..Default::default()
+        })
+        .exec(connection)
+        .await
+        .unwrap();
+        manga::Entity::find_by_id(result.last_insert_id)
+            .one(connection)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn sample_episode(ep_id: &str, ord: f64, pubtime: chrono::DateTime<Utc>, is_locked: bool) -> MangaEpisode {
+        MangaEpisode {
+            ep_id: ep_id.to_string(),
+            ord,
+            title: format!("标题{}", ep_id),
+            short_title: String::new(),
+            image_count: 3,
+            is_locked,
+            pubtime,
+            cover: String::new(),
+            extra: 0,
+            ep_type: 0,
+        }
+    }
+
+    #[test]
+    fn manga_incremental_ep_ids_first_and_incremental() {
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 10, 0, 0, 0).unwrap();
+        let epoch = chrono::DateTime::<Utc>::from_timestamp(0, 0).unwrap();
+        let comic = MangaComic {
+            title: "测试漫画".to_string(),
+            author: "作者".to_string(),
+            intro: String::new(),
+            cover: String::new(),
+            is_finish: false,
+            episodes: vec![
+                sample_episode("101", 1.0, t0 - chrono::Duration::days(10), false),
+                sample_episode("102", 2.0, t0, true),
+                sample_episode("103", 3.0, t0 + chrono::Duration::hours(1), false),
+                sample_episode("104", 4.0, t0 + chrono::Duration::hours(2), true),
+                sample_episode("105", 5.0, epoch, true),
+            ],
+        };
+        let first = manga_incremental_ep_ids(&comic, true, t0);
+        assert_eq!(first.len(), 5);
+        let inc = manga_incremental_ep_ids(&comic, false, t0);
+        assert_eq!(inc, HashSet::from(["103".to_string(), "104".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn process_manga_video_fills_pages_and_normalizes_status() {
+        let (dir, db) = setup_temp_db("fill-manga").await;
+        let pubtime = Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap();
+        let source = setup_manga_source(&db, pubtime.naive_utc()).await;
+        let source_enum = VideoSourceEnum::Manga(source.clone());
+        let ep = sample_episode("2001", 1.0, pubtime, false);
+        create_videos(vec![manga_video_info(&ep, "测试漫画", "")], &source_enum, &db)
+            .await
+            .unwrap();
+        let video_model = video::Entity::find()
+            .filter(video::Column::MangaId.eq(source.id))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let video_id = video_model.id;
+        assert!(video_model.single_page.is_none());
+        assert_eq!(video_model.download_status, 0);
+
+        process_manga_video(video_model, 3, &db, &source).await.unwrap();
+
+        let updated = video::Entity::find_by_id(video_id).one(&db).await.unwrap().unwrap();
+        assert_eq!(updated.single_page, Some(false));
+        assert!(updated.should_download);
+        assert!(updated.tags.is_some());
+        let st = VideoStatus::from(updated.download_status);
+        assert!(!st.get_completed());
+        assert!(st.should_run()[4]);
+        assert_eq!(<[u32; 5]>::from(st), [7, 7, 7, 7, 0]);
+
+        let pending = filter_unfilled_videos(source_enum.filter_expr(), &db).await.unwrap();
+        assert!(pending.is_empty());
+        let unhandled = filter_unhandled_video_pages(source_enum.filter_expr(), &db)
+            .await
+            .unwrap();
+        assert_eq!(unhandled.len(), 1);
+        assert_eq!(unhandled[0].1.len(), 3);
+
+        // 分页已存在时重复填充不重复插入
+        process_manga_video(updated, 3, &db, &source).await.unwrap();
+        let page_count = page::Entity::find()
+            .filter(page::Column::VideoId.eq(video_id))
+            .count(&db)
+            .await
+            .unwrap();
+        assert_eq!(page_count, 3);
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn manga_locked_skipped_and_unlocked_filled_in_same_round() {
+        let (dir, db) = setup_temp_db("manga-locked-unlock").await;
+        // 迁移默认 initial latest_row_at 为 1970-01-01, 首次扫描后推进到流内最大 pubtime (2026-01-05)
+        let latest = Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).unwrap();
+        let mut source = setup_manga_source(&db, latest.naive_utc()).await;
+
+        // 模拟首次扫描: 老 pubtime 的未锁定章节与锁定章节都入库
+        let old_pub = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        let new_pub = Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap();
+        let mut comic = MangaComic {
+            title: "测试漫画".to_string(),
+            author: "作者".to_string(),
+            intro: "简介".to_string(),
+            cover: String::new(),
+            is_finish: false,
+            episodes: vec![
+                sample_episode("3001", 1.0, old_pub, false),
+                sample_episode("3002", 2.0, old_pub, true),
+                sample_episode("3003", 3.0, new_pub, true),
+            ],
+        };
+
+        let (is_first, last_row_at) = manga_first_scan_and_latest(&source, &db).await.unwrap();
+        assert!(is_first);
+        let filter_ids = manga_incremental_ep_ids(&comic, is_first, last_row_at);
+        let source_enum = VideoSourceEnum::Manga(source.clone());
+        refresh_video_source(
+            &source_enum,
+            comic_into_video_stream(comic.clone(), Some(filter_ids)),
+            &db,
+        )
+        .await
+        .unwrap();
+
+        let all_rows = video::Entity::find()
+            .filter(video::Column::MangaId.eq(source.id))
+            .order_by_asc(video::Column::Bvid)
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(all_rows.len(), 3, "first scan persists locked and unlocked chapters");
+        let locked_row = all_rows.iter().find(|r| r.bvid == "3002").unwrap();
+        assert!(locked_row.is_locked);
+        assert!(!locked_row.should_download);
+        assert!(locked_row.single_page.is_none());
+
+        fill_manga_videos(&source_enum, &comic, &db).await.unwrap();
+        let unfilled_after_first = filter_unfilled_videos(source_enum.filter_expr(), &db).await.unwrap();
+        assert!(unfilled_after_first.is_empty(), "locked chapters stay unfilled");
+        let pending_first = filter_unhandled_video_pages(source_enum.filter_expr(), &db)
+            .await
+            .unwrap();
+        assert_eq!(pending_first.len(), 1);
+        assert_eq!(pending_first[0].0.bvid, "3001");
+
+        // 非首次扫描: latest_row_at 已推进, 老 pubtime 的新章节不再收录, 只收 pubtime > latest_row_at
+        source = manga::Entity::find_by_id(source.id).one(&db).await.unwrap().unwrap();
+        assert!(source.latest_row_at > latest.naive_utc());
+        let mut comic2 = comic.clone();
+        comic2.episodes.push(sample_episode("3004", 4.0, old_pub, false));
+        let even_newer = source.latest_row_at.and_utc() + chrono::Duration::hours(1);
+        comic2.episodes.push(sample_episode("3005", 5.0, even_newer, false));
+        let (is_first2, last_row2) = manga_first_scan_and_latest(&source, &db).await.unwrap();
+        assert!(!is_first2);
+        let filter_ids2 = manga_incremental_ep_ids(&comic2, is_first2, last_row2);
+        assert_eq!(filter_ids2, HashSet::from(["3005".to_string()]));
+        refresh_video_source(
+            &source_enum,
+            comic_into_video_stream(comic2.clone(), Some(filter_ids2)),
+            &db,
+        )
+        .await
+        .unwrap();
+        let bvids = video::Entity::find()
+            .filter(video::Column::MangaId.eq(source.id))
+            .all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.bvid)
+            .collect::<HashSet<_>>();
+        assert!(!bvids.contains("3004"));
+        assert!(bvids.contains("3005"));
+
+        // 上游解锁 3002: refresh_manga_metadata 保持 single_page=None, fill_manga_videos 当轮填充
+        for ep in &mut comic.episodes {
+            if ep.ep_id == "3002" {
+                ep.is_locked = false;
+            }
+        }
+        for ep in &mut comic2.episodes {
+            if ep.ep_id == "3002" {
+                ep.is_locked = false;
+            }
+        }
+        crate::adapter::refresh_manga_metadata(&mut source, &comic2, &db)
+            .await
+            .unwrap();
+        let unlocked_before_fill = video::Entity::find()
+            .filter(video::Column::Bvid.eq("3002"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!unlocked_before_fill.is_locked);
+        assert!(unlocked_before_fill.should_download);
+        assert!(unlocked_before_fill.single_page.is_none());
+        assert_eq!(unlocked_before_fill.download_status, 0);
+        let unfilled_ready = filter_unfilled_videos(source_enum.filter_expr(), &db).await.unwrap();
+        assert!(unfilled_ready.iter().any(|v| v.bvid == "3002"));
+
+        fill_manga_videos(&source_enum, &comic2, &db).await.unwrap();
+        let unlocked_after_fill = video::Entity::find()
+            .filter(video::Column::Bvid.eq("3002"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unlocked_after_fill.single_page, Some(false));
+        assert!(unlocked_after_fill.tags.is_some());
+        assert!(unlocked_after_fill.should_download);
+        let pending_after = filter_unhandled_video_pages(source_enum.filter_expr(), &db)
+            .await
+            .unwrap();
+        let pending_bvids = pending_after
+            .iter()
+            .map(|(v, _)| v.bvid.as_str())
+            .collect::<HashSet<_>>();
+        assert_eq!(pending_bvids, HashSet::from(["3001", "3002", "3005"]));
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }

@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import api from '$lib/api';
+	import BookOpenIcon from '@lucide/svelte/icons/book-open';
 	import SquareArrowOutUpRightIcon from '@lucide/svelte/icons/square-arrow-out-up-right';
 	import type { ApiError, VideoResponse, UpdateVideoStatusRequest } from '$lib/types';
 	import BrushCleaningIcon from '@lucide/svelte/icons/brush-cleaning';
@@ -198,17 +199,30 @@
 					<BrushCleaningIcon class="mr-2 h-4 w-4 {clearAndResetting ? 'animate-spin' : ''}" />
 					清空重置
 				</Button>
-				<Button
-					size="sm"
-					variant="outline"
-					class="shrink-0 cursor-pointer "
-					onclick={() =>
-						window.open(`https://www.bilibili.com/video/${videoData?.video.bvid}/`, '_blank')}
-					disabled={statusEditorLoading}
-				>
-					<SquareArrowOutUpRightIcon class="mr-2 h-4 w-4" />
-					在 B 站打开
-				</Button>
+				{#if videoData.video.manga_id == null}
+					<Button
+						size="sm"
+						variant="outline"
+						class="shrink-0 cursor-pointer "
+						onclick={() =>
+							window.open(`https://www.bilibili.com/video/${videoData?.video.bvid}/`, '_blank')}
+						disabled={statusEditorLoading}
+					>
+						<SquareArrowOutUpRightIcon class="mr-2 h-4 w-4" />
+						在 B 站打开
+					</Button>
+				{:else}
+					<Button
+						size="sm"
+						variant="outline"
+						class="shrink-0 cursor-pointer "
+						onclick={() => goto(`/videos?manga=${videoData?.video.manga_id}`)}
+						disabled={statusEditorLoading}
+					>
+						<BookOpenIcon class="mr-2 h-4 w-4" />
+						查看所属漫画
+					</Button>
+				{/if}
 			</div>
 		</div>
 
@@ -217,7 +231,9 @@
 				video={videoData.video}
 				mode="detail"
 				showActions={false}
-				taskNames={['视频封面', '视频信息', 'UP 主头像', 'UP 主信息', '分页下载']}
+				taskNames={videoData.video.manga_id != null
+					? ['-', '-', '-', '-', '章节下载']
+					: ['视频封面', '视频信息', 'UP 主头像', 'UP 主信息', '分页下载']}
 				bind:resetDialogOpen
 				bind:resetting
 				bind:clearAndResetDialogOpen
@@ -250,13 +266,16 @@
 								upper_name: '',
 								download_status: pageInfo.download_status,
 								should_download: videoData.video.should_download,
-								valid: videoData.video.valid
+								valid: videoData.video.valid,
+								is_locked: videoData.video.is_locked
 							}}
 							mode="page"
 							showActions={false}
 							customTitle="P{pageInfo.pid}: {pageInfo.name}"
 							customSubtitle=""
-							taskNames={['视频封面', '视频内容', '视频信息', '视频弹幕', '视频字幕']}
+							taskNames={videoData.video.manga_id != null
+								? ['-', '-', '-', '-', '页面下载']
+								: ['视频封面', '视频内容', '视频信息', '视频弹幕', '视频字幕']}
 						/>
 					{/each}
 				</div>
@@ -277,6 +296,12 @@
 			video={videoData.video}
 			pages={videoData.pages}
 			loading={statusEditorLoading}
+			taskNames={videoData.video.manga_id != null
+				? ['-', '-', '-', '-', '章节下载']
+				: ['视频封面', '视频信息', 'UP 主头像', 'UP 主信息', '分页下载']}
+			pageTaskNames={videoData.video.manga_id != null
+				? ['-', '-', '-', '-', '页面下载']
+				: ['视频封面', '视频内容', '视频信息', '视频弹幕', '视频字幕']}
 			onsubmit={handleStatusEditorSubmit}
 		/>
 	{/if}

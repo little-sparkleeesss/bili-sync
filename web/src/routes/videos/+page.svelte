@@ -293,6 +293,9 @@
 		if (video.watch_later_id != null) {
 			return sourceMap.get(`watch_later:${video.watch_later_id}`) || null;
 		}
+		if (video.manga_id != null) {
+			return sourceMap.get(`manga:${video.manga_id}`) || null;
+		}
 		return null;
 	}
 
@@ -385,6 +388,13 @@
 	});
 
 	$: totalPages = videosData ? Math.ceil(videosData.total_count / pageSize) : 0;
+	$: bulkScope = (
+		$appStateStore.videoSource
+			? $appStateStore.videoSource.type === 'manga'
+				? 'manga'
+				: 'video'
+			: 'mixed'
+	) as 'manga' | 'video' | 'mixed';
 	$: hasFilters = hasActiveFilters($appStateStore);
 	$: filterDescriptionParts = videoSources && $appStateStore && getFilterDescriptionParts();
 </script>
@@ -531,6 +541,7 @@
 			<VideoCard
 				{video}
 				source={getVideoSource(video)}
+				taskNames={video.manga_id != null ? ['-', '-', '-', '-', '章节下载'] : []}
 				onReset={async (forceReset: boolean) => {
 					await handleResetVideo(video.id, forceReset);
 				}}
@@ -620,5 +631,12 @@
 	{hasFilters}
 	loading={updatingAll}
 	filterDescriptionParts={filterDescriptionParts || []}
+	scope={bulkScope}
+	taskNames={bulkScope === 'manga'
+		? ['-', '-', '-', '-', '章节下载']
+		: ['视频封面', '视频信息', 'UP 主头像', 'UP 主信息', '分页下载']}
+	pageTaskNames={bulkScope === 'manga'
+		? ['-', '-', '-', '-', '页面下载']
+		: ['视频封面', '视频内容', '视频信息', '视频弹幕', '视频字幕']}
 	onsubmit={handleUpdateAllVideos}
 />

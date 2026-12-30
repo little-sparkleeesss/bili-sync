@@ -115,6 +115,40 @@ impl VideoInfo {
                 ..default
             },
             VideoInfo::Detail { .. } => unreachable!(),
+            VideoInfo::Manga {
+                title,
+                bvid,
+                cover,
+                intro,
+                pubtime,
+                show_title,
+                episode_number,
+                share_copy,
+                author,
+                is_locked,
+                ..
+            } => {
+                let name = share_copy.filter(|s| !s.is_empty()).or(show_title).unwrap_or(title);
+                bili_sync_entity::video::ActiveModel {
+                    bvid: Set(bvid),
+                    name: Set(name),
+                    intro: Set(intro),
+                    cover: Set(cover),
+                    ctime: Set(pubtime.naive_utc()),
+                    pubtime: Set(pubtime.naive_utc()),
+                    favtime: Set(pubtime.naive_utc()),
+                    download_status: Set(0),
+                    category: Set(2),
+                    valid: Set(true),
+                    should_download: Set(!is_locked),
+                    upper_id: Set(0),
+                    upper_name: Set(author.unwrap_or_else(|| "漫画".to_string())),
+                    upper_face: Set(String::new()),
+                    episode_number: Set(episode_number),
+                    is_locked: Set(is_locked),
+                    ..default
+                }
+            }
         }
     }
 
@@ -180,20 +214,26 @@ impl VideoInfo {
             | VideoInfo::Favorite { fav_time: time, .. }
             | VideoInfo::WatchLater { fav_time: time, .. }
             | VideoInfo::Submission { ctime: time, .. }
-            | VideoInfo::Dynamic { pubtime: time, .. } => time,
+            | VideoInfo::Dynamic { pubtime: time, .. }
+            | VideoInfo::Manga { pubtime: time, .. } => time,
             VideoInfo::Detail { .. } => unreachable!(),
         }
     }
 
-    pub fn bvid_owned(self) -> String {
+    pub fn bvid(&self) -> &str {
         match self {
             VideoInfo::Collection { bvid, .. }
             | VideoInfo::Favorite { bvid, .. }
             | VideoInfo::WatchLater { bvid, .. }
             | VideoInfo::Submission { bvid, .. }
             | VideoInfo::Dynamic { bvid, .. }
+            | VideoInfo::Manga { bvid, .. }
             | VideoInfo::Detail { bvid, .. } => bvid,
         }
+    }
+
+    pub fn bvid_owned(self) -> String {
+        self.bvid().to_owned()
     }
 }
 

@@ -9,6 +9,7 @@
 	import * as Table from '$lib/components/ui/table/index.js';
 	import * as Tabs from '$lib/components/ui/tabs/index.js';
 	import * as Dialog from '$lib/components/ui/dialog/index.js';
+	import BookOpenIcon from '@lucide/svelte/icons/book-open';
 	import CircleCheckBigIcon from '@lucide/svelte/icons/circle-check-big';
 	import CircleXIcon from '@lucide/svelte/icons/circle-x';
 	import ClockIcon from '@lucide/svelte/icons/clock';
@@ -26,6 +27,8 @@
 	import type {
 		ApiError,
 		FilterOption,
+		MangaComicResponse,
+		UpdateVideoSourceRequest,
 		VideoSourceDetail,
 		VideoSourcesDetailsResponse,
 		Rule
@@ -43,7 +46,7 @@
 
 	// 添加对话框状态
 	let showAddDialog = false;
-	let addDialogType: 'favorites' | 'collections' | 'submissions' = 'favorites';
+	let addDialogType: 'favorites' | 'collections' | 'submissions' | 'manga' = 'favorites';
 	let adding = false;
 
 	// 编辑对话框状态
@@ -87,12 +90,26 @@
 	let favoriteForm = { fid: '', path: '' };
 	let collectionForm = { sid: '', mid: '', collection_type: '2', path: '' }; // 默认为合集
 	let submissionForm = { upper_id: '', path: '' };
+	let mangaForm = { comic_id: '', path: '' };
+	let mangaPreview: MangaComicResponse | null = null;
+	let mangaPreviewLoading = false;
+	let mangaAutoFilledPath = '';
+
+	function handleMangaComicIdInput() {
+		mangaPreview = null;
+		const shouldClearPath = mangaAutoFilledPath !== '' && mangaForm.path === mangaAutoFilledPath;
+		mangaAutoFilledPath = '';
+		if (shouldClearPath) {
+			mangaForm.path = '';
+		}
+	}
 
 	const TAB_CONFIG = {
 		favorites: { label: '收藏夹', icon: HeartIcon },
 		collections: { label: '合集 / 列表', icon: FolderIcon },
 		submissions: { label: '用户投稿', icon: UserIcon },
-		watch_later: { label: '稍后再看', icon: ClockIcon }
+		watch_later: { label: '稍后再看', icon: ClockIcon },
+		manga: { label: '漫画', icon: BookOpenIcon }
 	} as const;
 
 	// 数据加载
@@ -190,28 +207,41 @@
 			return;
 		}
 		saving = true;
+		const isMangaEdit = editingType === 'manga';
 		try {
-			let response = await api.updateVideoSource(editingType, editingSource.id, {
-				path: editForm.path,
-				enabled: editForm.enabled,
-				rule: editForm.rule,
-				useDynamicApi: editForm.useDynamicApi,
-				filterOption: useCustomFilterOption ? editFilterOption : null
-			});
+			const payload: UpdateVideoSourceRequest = isMangaEdit
+				? {
+						path: editForm.path,
+						enabled: editForm.enabled
+					}
+				: {
+						path: editForm.path,
+						enabled: editForm.enabled,
+						rule: editForm.rule,
+						useDynamicApi: editForm.useDynamicApi,
+						filterOption: useCustomFilterOption ? editFilterOption : null
+					};
+			let response = await api.updateVideoSource(editingType, editingSource.id, payload);
 			// 更新本地数据
 			if (videoSourcesData && editingSource) {
 				const sources = videoSourcesData[
 					editingType as keyof VideoSourcesDetailsResponse
 				] as VideoSourceDetail[];
-				sources[editingIdx] = {
-					...sources[editingIdx],
-					path: editForm.path,
-					enabled: editForm.enabled,
-					rule: editForm.rule,
-					useDynamicApi: editForm.useDynamicApi,
-					filterOption: useCustomFilterOption ? structuredClone(editFilterOption) : null,
-					ruleDisplay: response.data.ruleDisplay
-				};
+				sources[editingIdx] = isMangaEdit
+					? {
+							...sources[editingIdx],
+							path: editForm.path,
+							enabled: editForm.enabled
+						}
+					: {
+							...sources[editingIdx],
+							path: editForm.path,
+							enabled: editForm.enabled,
+							rule: editForm.rule,
+							useDynamicApi: editForm.useDynamicApi,
+							filterOption: useCustomFilterOption ? structuredClone(editFilterOption) : null,
+							ruleDisplay: response.data.ruleDisplay
+						};
 				videoSourcesData = { ...videoSourcesData };
 			}
 			showEditDialog = false;
@@ -278,13 +308,55 @@
 	}
 
 	// 打开添加对话框
-	function openAddDialog(type: 'favorites' | 'collections' | 'submissions') {
+	function openAddDialog(type: 'favorites' | 'collections' | 'submissions' | 'manga') {
 		addDialogType = type;
 		// 重置表单
 		favoriteForm = { fid: '', path: '' };
 		collectionForm = { sid: '', mid: '', collection_type: '2', path: '' };
 		submissionForm = { upper_id: '', path: '' };
+		mangaForm = { comic_id: '', path: '' };
+		mangaPreview = null;
+		mangaAutoFilledPath = '';
 		showAddDialog = true;
+	}
+
+	// 查询漫画作品信息并填充默认路径
+	async function lookupManga() {
+		const comicId = mangaForm.comic_id.trim();
+		if (!comicId) {
+			toast.error('请输入漫画 ID 或链接');
+			return;
+		}
+		mangaPreview = null;
+		mangaPreviewLoading = true;
+		try {
+			const response = await api.getMangaComic(comicId);
+			if (mangaForm.comic_id.trim() !== comicId) {
+				return;
+			}
+			mangaPreview = response.data;
+			if (!mangaForm.path.trim()) {
+				try {
+					const pathResponse = await api.getDefaultPath('manga', response.data.title);
+					if (mangaForm.comic_id.trim() !== comicId) {
+						return;
+					}
+					if (!mangaForm.path.trim() && pathResponse.data) {
+						mangaForm.path = pathResponse.data;
+						mangaAutoFilledPath = pathResponse.data;
+					}
+				} catch {
+					// 默认路径只是便捷填充，失败不影响作品查询结果
+				}
+			}
+		} catch (error) {
+			mangaPreview = null;
+			toast.error('查询漫画失败', {
+				description: (error as ApiError).message
+			});
+		} finally {
+			mangaPreviewLoading = false;
+		}
 	}
 
 	// 处理添加
@@ -324,6 +396,16 @@
 						path: submissionForm.path
 					});
 					break;
+				case 'manga':
+					if (!mangaForm.comic_id.trim() || !mangaForm.path.trim()) {
+						toast.error('请填写完整的漫画信息');
+						return;
+					}
+					await api.insertManga({
+						comic_id: mangaForm.comic_id.trim(),
+						path: mangaForm.path
+					});
+					break;
 			}
 
 			toast.success('添加成功');
@@ -356,7 +438,7 @@
 		</div>
 	{:else if videoSourcesData}
 		<Tabs.Root bind:value={activeTab} class="w-full">
-			<Tabs.List class="grid w-full grid-cols-4">
+			<Tabs.List class="grid w-full grid-cols-5">
 				{#each Object.entries(TAB_CONFIG) as [key, config] (key)}
 					<Tabs.Trigger value={key} class="relative">
 						{config.label}
@@ -368,7 +450,7 @@
 				<Tabs.Content value={key} class="mt-6">
 					<div class="mb-4 flex items-center justify-between">
 						<div></div>
-						{#if key === 'favorites' || key === 'collections' || key === 'submissions'}
+						{#if key === 'favorites' || key === 'collections' || key === 'submissions' || key === 'manga'}
 							<Button size="sm" onclick={() => openAddDialog(key)} class="flex items-center gap-2">
 								<PlusIcon class="h-4 w-4" />
 								手动添加
@@ -534,11 +616,13 @@
 									还没有添加任何合集或列表订阅
 								{:else if key === 'submissions'}
 									还没有添加任何用户投稿订阅
+								{:else if key === 'manga'}
+									还没有添加任何漫画订阅
 								{:else}
 									还没有添加稍后再看订阅
 								{/if}
 							</p>
-							{#if key === 'favorites' || key === 'collections' || key === 'submissions'}
+							{#if key === 'favorites' || key === 'collections' || key === 'submissions' || key === 'manga'}
 								<Button onclick={() => openAddDialog(key)} class="flex items-center gap-2">
 									<PlusIcon class="h-4 w-4" />
 									手动添加
@@ -606,21 +690,28 @@
 				{/if}
 
 				<!-- 规则编辑器 -->
-				<div>
-					<RuleEditor rule={editForm.rule} onRuleChange={(rule) => (editForm.rule = rule)} />
-				</div>
-
-				<div class="space-y-4">
-					<div class="flex items-center space-x-2">
-						<Switch bind:checked={useCustomFilterOption} />
-						<Label class="text-sm font-medium">覆盖全局流设置</Label>
+				{#if editingType !== 'manga'}
+					<div>
+						<RuleEditor rule={editForm.rule} onRuleChange={(rule) => (editForm.rule = rule)} />
 					</div>
-					{#if editFilterOption}
-						<div class="border-muted ml-3 border-l-2 pl-6">
-							<FilterOptionEditor bind:value={editFilterOption} disabled={!useCustomFilterOption} />
+				{/if}
+
+				{#if editingType !== 'manga'}
+					<div class="space-y-4">
+						<div class="flex items-center space-x-2">
+							<Switch bind:checked={useCustomFilterOption} />
+							<Label class="text-sm font-medium">覆盖全局流设置</Label>
 						</div>
-					{/if}
-				</div>
+						{#if editFilterOption}
+							<div class="border-muted ml-3 border-l-2 pl-6">
+								<FilterOptionEditor
+									bind:value={editFilterOption}
+									disabled={!useCustomFilterOption}
+								/>
+							</div>
+						{/if}
+					</div>
+				{/if}
 			</div>
 			<div class="mt-8 flex justify-end gap-3">
 				<Button variant="outline" onclick={() => (showEditDialog = false)} disabled={saving}>
@@ -733,6 +824,8 @@
 					添加收藏夹
 				{:else if addDialogType === 'collections'}
 					添加合集
+				{:else if addDialogType === 'manga'}
+					添加漫画
 				{:else}
 					添加用户投稿
 				{/if}
@@ -794,6 +887,50 @@
 						</div>
 						<p class="text-muted-foreground text-xs">可从合集/列表页面URL中获取相应ID</p>
 					</div>
+				{:else if addDialogType === 'manga'}
+					<div class="space-y-4">
+						<div>
+							<Label for="manga-comic-id" class="text-sm font-medium">漫画 ID / 链接</Label>
+							<Input
+								id="manga-comic-id"
+								type="text"
+								bind:value={mangaForm.comic_id}
+								oninput={handleMangaComicIdInput}
+								placeholder="mc25969 或 https://manga.bilibili.com/detail/mc25969"
+								class="mt-1"
+							/>
+						</div>
+						<Button
+							type="button"
+							variant="outline"
+							onclick={lookupManga}
+							disabled={mangaPreviewLoading}
+						>
+							{mangaPreviewLoading ? '查询中...' : '查询作品'}
+						</Button>
+						{#if mangaPreview}
+							<div class="bg-muted/50 flex gap-3 rounded-md border p-3">
+								{#if mangaPreview.cover}
+									<img
+										src={mangaPreview.cover}
+										alt={mangaPreview.title}
+										class="h-24 w-16 rounded object-cover"
+										referrerpolicy="no-referrer"
+									/>
+								{/if}
+								<div class="min-w-0 space-y-1 text-sm">
+									<div class="truncate font-medium">{mangaPreview.title}</div>
+									<div class="text-muted-foreground text-xs">
+										{mangaPreview.author || '未知作者'}
+									</div>
+									<div class="text-muted-foreground text-xs">
+										共 {mangaPreview.episode_count} 话（免费 {mangaPreview.free_episode_count} 话）{#if mangaPreview.is_finish}
+											· 已完结{/if}
+									</div>
+								</div>
+							</div>
+						{/if}
+					</div>
 				{:else}
 					<div class="space-y-4">
 						<div>
@@ -823,6 +960,14 @@
 							id="path"
 							type="text"
 							bind:value={collectionForm.path}
+							placeholder="请输入下载路径，例如：/path/to/download"
+							class="mt-1"
+						/>
+					{:else if addDialogType === 'manga'}
+						<Input
+							id="path"
+							type="text"
+							bind:value={mangaForm.path}
 							placeholder="请输入下载路径，例如：/path/to/download"
 							class="mt-1"
 						/>

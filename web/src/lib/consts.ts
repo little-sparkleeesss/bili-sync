@@ -1,3 +1,4 @@
+import BookOpenIcon from '@lucide/svelte/icons/book-open';
 import ClockIcon from '@lucide/svelte/icons/clock';
 import FolderIcon from '@lucide/svelte/icons/folder';
 import HeartIcon from '@lucide/svelte/icons/heart';
@@ -7,5 +8,6 @@ export const VIDEO_SOURCES = {
 	FAVORITE: { type: 'favorite', title: '收藏夹', icon: HeartIcon },
 	COLLECTION: { type: 'collection', title: '合集 / 列表', icon: FolderIcon },
 	SUBMISSION: { type: 'submission', title: '用户投稿', icon: UserIcon },
-	WATCH_LATER: { type: 'watch_later', title: '稍后再看', icon: ClockIcon }
+	WATCH_LATER: { type: 'watch_later', title: '稍后再看', icon: ClockIcon },
+	MANGA: { type: 'manga', title: '漫画', icon: BookOpenIcon }
 };

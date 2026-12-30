@@ -13,6 +13,7 @@ pub struct VideoSourcesResponse {
     pub favorite: Vec<VideoSource>,
     pub submission: Vec<VideoSource>,
     pub watch_later: Vec<VideoSource>,
+    pub manga: Vec<VideoSource>,
 }
 
 #[derive(Serialize)]
@@ -76,15 +77,20 @@ pub struct VideoInfo {
     pub upper_name: String,
     pub valid: bool,
     pub should_download: bool,
+    #[serde(default)]
+    pub is_locked: bool,
     #[serde(serialize_with = "serde_video_download_status")]
     pub download_status: i64,
     pub collection_id: Option<i32>,
     pub favorite_id: Option<i32>,
     pub submission_id: Option<i32>,
     pub watch_later_id: Option<i32>,
+    pub manga_id: Option<i32>,
+    #[serde(default)]
+    pub single_page: Option<bool>,
 }
 
-#[derive(Serialize, DerivePartialModel, FromQueryResult)]
+#[derive(Serialize, Clone, DerivePartialModel, FromQueryResult)]
 #[sea_orm(entity = "page::Entity")]
 pub struct PageInfo {
     pub id: i32,
@@ -100,6 +106,8 @@ pub struct PageInfo {
 pub struct SimpleVideoInfo {
     pub id: i32,
     pub download_status: i64,
+    pub manga_id: Option<i32>,
+    pub single_page: Option<bool>,
 }
 
 #[derive(Serialize, DerivePartialModel, FromQueryResult, Clone, Copy)]
@@ -178,6 +186,7 @@ pub struct VideoSourcesDetailsResponse {
     pub favorites: Vec<VideoSourceDetail>,
     pub submissions: Vec<VideoSourceDetail>,
     pub watch_later: Vec<VideoSourceDetail>,
+    pub manga: Vec<VideoSourceDetail>,
 }
 
 #[derive(Debug, Serialize, FromQueryResult)]
@@ -192,6 +201,7 @@ pub struct DashBoardResponse {
     pub enabled_collections: u64,
     pub enabled_submissions: u64,
     pub enable_watch_later: bool,
+    pub enabled_manga: u64,
     pub videos_by_day: Vec<DayCountPair>,
 }
 
@@ -237,6 +247,18 @@ pub type PollQrcodeResponse = PollStatus;
 pub struct FullSyncVideoSourceResponse {
     pub removed_count: usize,
     pub warnings: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+pub struct MangaComicResponse {
+    pub comic_id: String,
+    pub title: String,
+    pub author: String,
+    pub intro: String,
+    pub cover: String,
+    pub is_finish: bool,
+    pub episode_count: usize,
+    pub free_episode_count: usize,
 }
 
 #[derive(Serialize)]

@@ -71,6 +71,7 @@ export const ToFilterParams = (
 	favorite?: number;
 	submission?: number;
 	watch_later?: number;
+	manga?: number;
 	status_filter?: Exclude<StatusFilterValue, null>;
 	validation_filter?: Exclude<ValidationFilterValue, null>;
 	created_from?: string;
@@ -82,6 +83,7 @@ export const ToFilterParams = (
 		favorite?: number;
 		submission?: number;
 		watch_later?: number;
+		manga?: number;
 		status_filter?: Exclude<StatusFilterValue, null>;
 		validation_filter?: Exclude<ValidationFilterValue, null>;
 		created_from?: string;
@@ -94,7 +96,8 @@ export const ToFilterParams = (
 
 	if (state.videoSource && state.videoSource.type && state.videoSource.id) {
 		const { type, id } = state.videoSource;
-		params[type as 'collection' | 'favorite' | 'submission' | 'watch_later'] = parseInt(id);
+		params[type as 'collection' | 'favorite' | 'submission' | 'watch_later' | 'manga'] =
+			parseInt(id);
 	}
 	if (state.statusFilter) {
 		params.status_filter = state.statusFilter;

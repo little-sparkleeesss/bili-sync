@@ -41,6 +41,9 @@ jobs:
 
       - name: cargo test
         run: cargo test
+
+      - name: manga signer tests
+        run: node --test scripts/tests/manga-signer.test.cjs
   check-frontend:
     name: Run frontend checks
     runs-on: ubuntu-24.04

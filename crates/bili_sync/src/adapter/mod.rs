@@ -1,5 +1,6 @@
 mod collection;
 mod favorite;
+mod manga;
 mod submission;
 mod watch_later;
 
@@ -11,6 +12,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use enum_dispatch::enum_dispatch;
 use futures::Stream;
+pub(crate) use manga::{manga_first_scan_and_latest, manga_incremental_ep_ids, refresh_manga_metadata};
 use sea_orm::ActiveValue::Set;
 use sea_orm::DatabaseConnection;
 use sea_orm::entity::prelude::*;
@@ -19,6 +21,7 @@ use sea_orm::sea_query::SimpleExpr;
 #[rustfmt::skip]
 use bili_sync_entity::collection::Model as Collection;
 use bili_sync_entity::favorite::Model as Favorite;
+use bili_sync_entity::manga::Model as Manga;
 use bili_sync_entity::rule::Rule;
 use bili_sync_entity::submission::Model as Submission;
 use bili_sync_entity::watch_later::Model as WatchLater;
@@ -31,6 +34,7 @@ pub enum VideoSourceEnum {
     Collection,
     Submission,
     WatchLater,
+    Manga,
 }
 
 #[enum_dispatch(VideoSourceEnum)]
@@ -132,6 +136,7 @@ pub enum _ActiveModel {
     Collection(bili_sync_entity::collection::ActiveModel),
     Submission(bili_sync_entity::submission::ActiveModel),
     WatchLater(bili_sync_entity::watch_later::ActiveModel),
+    Manga(bili_sync_entity::manga::ActiveModel),
 }
 
 impl _ActiveModel {
@@ -153,6 +158,9 @@ impl _ActiveModel {
                 } else {
                     model.save(connection).await?;
                 }
+            }
+            _ActiveModel::Manga(model) => {
+                model.save(connection).await?;
             }
         }
         Ok(())

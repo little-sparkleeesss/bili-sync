@@ -32,3 +32,7 @@ pub fn default_collection_path() -> String {
 pub fn default_submission_path() -> String {
     "投稿/{{name}}".to_owned()
 }
+
+pub fn default_manga_path() -> String {
+    "漫画/{{name}}".to_owned()
+}

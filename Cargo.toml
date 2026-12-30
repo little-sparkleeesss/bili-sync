@@ -92,6 +92,7 @@ tracing-subscriber = { version = "0.3.24", features = ["chrono", "json"] }
 ua_generator = { version = "0.5.94", default-features = false }
 uuid = { version = "1.29.3", features = ["v4"] }
 validator = { version = "0.21.0", features = ["derive"] }
+zip = { version = "3.0.0", default-features = false }
 
 [workspace.metadata.release]
 release = false

@@ -29,6 +29,7 @@ mod danmaku;
 mod dynamic;
 mod error;
 mod favorite_list;
+pub mod manga;
 mod me;
 mod submission;
 mod subtitle;
@@ -218,6 +219,30 @@ pub enum VideoInfo {
         cover: String,
         #[serde(default)]
         pubtime: DateTime<Utc>,
+    },
+    /// 从哔哩哔哩漫画接口获取的章节信息（由签名器结果构造，而非直接反序列化）
+    Manga {
+        /// 哨兵字段：外部接口 JSON 不会包含该键，避免 untagged 反序列化误匹配到该变体
+        #[serde(rename = "__bili_sync_manga")]
+        __marker: (),
+        /// 作品名
+        title: String,
+        /// 漫画没有 bvid，用 `ep_id` 占位，保证同一作品内唯一
+        bvid: String,
+        cover: String,
+        intro: String,
+        #[serde(with = "ts_seconds")]
+        pubtime: DateTime<Utc>,
+        /// 话标题
+        show_title: Option<String>,
+        /// 正篇集序（特典 / 番外为 None）
+        episode_number: Option<i32>,
+        share_copy: Option<String>,
+        /// 作者（B 漫 `author_name` 数组拼接）
+        author: Option<String>,
+        /// 上游是否处于锁定/付费状态(入库后由 `is_locked` 列驱动筛选与跳过逻辑)
+        #[serde(default)]
+        is_locked: bool,
     },
 }
 

@@ -15,6 +15,11 @@ pub struct Model {
     pub favorite_id: Option<i32>,
     pub watch_later_id: Option<i32>,
     pub submission_id: Option<i32>,
+    pub manga_id: Option<i32>,
+    /// 漫画章节的集序号（正篇为 ord，特典为 None）
+    pub episode_number: Option<i32>,
+    /// 漫画章节当前在上游是否锁定/付费（仅漫画源使用）
+    pub is_locked: bool,
     pub upper_id: i64,
     pub upper_name: String,
     pub upper_face: String,
