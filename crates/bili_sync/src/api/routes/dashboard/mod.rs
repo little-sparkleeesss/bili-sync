@@ -15,7 +15,14 @@ pub(super) fn router() -> Router {
 async fn get_dashboard(
     Extension(db): Extension<DatabaseConnection>,
 ) -> Result<ApiResponse<DashBoardResponse>, ApiError> {
-    let (enabled_favorites, enabled_collections, enabled_submissions, enabled_watch_later, videos_by_day) = tokio::try_join!(
+    let (
+        enabled_favorites,
+        enabled_collections,
+        enabled_submissions,
+        enabled_watch_later,
+        enabled_manga,
+        videos_by_day,
+    ) = tokio::try_join!(
         favorite::Entity::find()
             .filter(favorite::Column::Enabled.eq(true))
             .count(&db),
@@ -28,6 +35,7 @@ async fn get_dashboard(
         watch_later::Entity::find()
             .filter(watch_later::Column::Enabled.eq(true))
             .count(&db),
+        manga::Entity::find().filter(manga::Column::Enabled.eq(true)).count(&db),
         DayCountPair::find_by_statement(Statement::from_string(
             db.get_database_backend(),
             dashboard_day_count_sql(db.get_database_backend()),
@@ -39,6 +47,7 @@ async fn get_dashboard(
         enabled_collections,
         enabled_submissions,
         enable_watch_later: enabled_watch_later > 0,
+        enabled_manga,
         videos_by_day,
     }))
 }

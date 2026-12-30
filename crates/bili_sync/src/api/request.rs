@@ -37,6 +37,7 @@ pub struct VideosRequest {
     pub favorite: Option<i32>,
     pub submission: Option<i32>,
     pub watch_later: Option<i32>,
+    pub manga: Option<i32>,
     pub query: Option<String>,
     pub status_filter: Option<StatusFilter>,
     pub validation_filter: Option<ValidationFilter>,
@@ -58,6 +59,7 @@ pub struct ResetFilteredVideoStatusRequest {
     pub favorite: Option<i32>,
     pub submission: Option<i32>,
     pub watch_later: Option<i32>,
+    pub manga: Option<i32>,
     pub query: Option<String>,
     pub status_filter: Option<StatusFilter>,
     pub validation_filter: Option<ValidationFilter>,
@@ -98,6 +100,7 @@ pub struct UpdateFilteredVideoStatusRequest {
     pub favorite: Option<i32>,
     pub submission: Option<i32>,
     pub watch_later: Option<i32>,
+    pub manga: Option<i32>,
     pub query: Option<String>,
     pub status_filter: Option<StatusFilter>,
     pub validation_filter: Option<ValidationFilter>,
@@ -109,6 +112,10 @@ pub struct UpdateFilteredVideoStatusRequest {
     #[serde(default)]
     #[validate(nested)]
     pub page_updates: Vec<StatusUpdate>,
+    /// 调用方提交的是通用视频任务标签(非漫画标签)时置为 true, 后端据此跳过漫画章节/分页,
+    /// 防止把通用标签的 index 4 写到漫画的章节下载/页面下载位上.
+    #[serde(default)]
+    pub exclude_manga: bool,
 }
 
 #[derive(Deserialize)]
@@ -149,12 +156,26 @@ pub struct InsertSubmissionRequest {
 }
 
 #[derive(Deserialize, Validate)]
+pub struct InsertMangaRequest {
+    /// 漫画 ID 或 `https://manga.bilibili.com/detail/mc25969` 形式的链接
+    #[validate(length(min = 1))]
+    pub comic_id: String,
+    #[validate(custom(function = "crate::utils::validation::validate_path"))]
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MangaComicRequest {
+    pub comic_id: String,
+}
+
+#[derive(Deserialize, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateVideoSourceRequest {
     #[validate(custom(function = "crate::utils::validation::validate_path"))]
     pub path: String,
     pub enabled: bool,
-    /// 外层 Option 区分字段是否提供（缺失不动，显式 null 清空），内层 Option 为实际值
+    /// 外层 Option 区分字段是否提供(缺失不动，显式 null 清空)，内层 Option 为实际值
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub rule: Option<Option<Rule>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -181,8 +202,8 @@ pub struct FullSyncVideoSourceRequest {
 mod tests {
     use super::*;
 
-    /// 验证 rule/filter_option 的三态语义：字段缺失 → None（不更新），
-    /// 显式 null → Some(None)（清空），有值 → Some(Some(v))（写入）
+    /// 验证 rule/filter_option 的三态语义：字段缺失 → None(不更新)，
+    /// 显式 null → Some(None)(清空)，有值 → Some(Some(v))(写入)
     #[test]
     fn update_video_source_request_rule_semantics() {
         // 字段缺失 → 不更新

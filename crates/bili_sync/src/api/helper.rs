@@ -22,14 +22,24 @@ impl StatusFilter {
 
 impl ValidationFilter {
     pub fn to_video_query(&self) -> SimpleExpr {
+        // 已真正下载完成的章节(所有子任务均为 STATUS_OK, 即漫画 CBZ 已打包落盘)即使后来被上游重新上锁,
+        // 本地 CBZ 仍然有效, 不应因 is_locked 被归到「跳过」或从「有效」中排除。
+        // 注意不能只看最高位 completed 标志: 重试次数耗尽(无 CBZ)也会置 completed 位。
+        // is_locked=true 只会出现在漫画上, 普通视频的筛选结果不受影响。
+        let succeeded_expr: SimpleExpr = (0..5)
+            .map(|offset| VideoStatus::query_builder().subtask_succeeded(offset))
+            .reduce(|acc, expr| acc.and(expr))
+            .expect("5 subtask expressions");
+        let locked_unfinished = video::Column::IsLocked.eq(true).and(succeeded_expr.not());
         match self {
             ValidationFilter::Invalid => video::Column::Valid.eq(false),
             ValidationFilter::Skipped => video::Column::Valid
                 .eq(true)
-                .and(video::Column::ShouldDownload.eq(false)),
+                .and(video::Column::ShouldDownload.eq(false).or(locked_unfinished)),
             ValidationFilter::Normal => video::Column::Valid
                 .eq(true)
-                .and(video::Column::ShouldDownload.eq(true)),
+                .and(video::Column::ShouldDownload.eq(true))
+                .and(locked_unfinished.not()),
         }
     }
 }
@@ -146,4 +156,93 @@ async fn execute_page_update_batch(
     );
     txn.execute_unprepared(&sql).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bili_sync_entity::video;
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::{EntityTrait, IntoActiveModel, QueryFilter};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn validation_filter_keeps_relocked_completed_chapter_normal() {
+        let dir = std::env::temp_dir().join(format!(
+            "bili-sync-validation-filter-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let db = crate::database::setup_database(&crate::database::database_url(&dir.join("test.sqlite")))
+            .await
+            .unwrap();
+
+        let completed: i64 = i64::from(crate::utils::status::VideoStatus::from([7; 5]));
+        let cases = [
+            ("free", true, true, false, 0i64),
+            ("locked-unfilled", true, true, true, 0i64),
+            ("completed-then-relocked", true, true, true, completed),
+            // 重试耗尽置了 completed 位但子任务 4 仍为失败状态(= 4), 没有 CBZ, 仍算锁定未完成
+            (
+                "exhausted-retry-relocked",
+                true,
+                true,
+                true,
+                0x8000_0000 | (4 << 12) | 0x7f,
+            ),
+            ("rule-skipped", true, false, false, 0i64),
+        ];
+        let mut ids = Vec::new();
+        for (label, valid, should_download, is_locked, download_status) in cases {
+            let res = video::Entity::insert(video::ActiveModel {
+                bvid: Set(label.to_string()),
+                name: Set(label.to_string()),
+                valid: Set(valid),
+                should_download: Set(should_download),
+                is_locked: Set(is_locked),
+                download_status: Set(download_status),
+                id: sea_orm::ActiveValue::NotSet,
+                created_at: sea_orm::ActiveValue::NotSet,
+                ..video::Model::default().into_active_model()
+            })
+            .exec(&db)
+            .await
+            .unwrap();
+            ids.push((label, res.last_insert_id));
+        }
+
+        let mut normal_labels = Vec::new();
+        for (label, id) in &ids {
+            if video::Entity::find_by_id(*id)
+                .filter(ValidationFilter::Normal.to_video_query())
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                normal_labels.push(*label);
+            }
+        }
+        let mut skipped_labels = Vec::new();
+        for (label, id) in &ids {
+            if video::Entity::find_by_id(*id)
+                .filter(ValidationFilter::Skipped.to_video_query())
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                skipped_labels.push(*label);
+            }
+        }
+        assert_eq!(normal_labels, vec!["free", "completed-then-relocked"]);
+        assert_eq!(
+            skipped_labels,
+            vec!["locked-unfilled", "exhausted-retry-relocked", "rule-skipped"]
+        );
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }

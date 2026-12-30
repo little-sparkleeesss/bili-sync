@@ -18,14 +18,15 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QuerySelect, QueryTr
 use crate::adapter::{_ActiveModel, VideoSource as _, VideoSourceEnum};
 use crate::api::error::InnerApiError;
 use crate::api::request::{
-    DefaultPathRequest, FullSyncVideoSourceRequest, InsertCollectionRequest, InsertFavoriteRequest,
-    InsertSubmissionRequest, UpdateVideoSourceRequest,
+    DefaultPathRequest, FullSyncVideoSourceRequest, InsertCollectionRequest, InsertFavoriteRequest, InsertMangaRequest,
+    InsertSubmissionRequest, MangaComicRequest, UpdateVideoSourceRequest,
 };
 use crate::api::response::{
-    FullSyncVideoSourceResponse, UpdateVideoSourceResponse, VideoSource, VideoSourceDetail,
+    FullSyncVideoSourceResponse, MangaComicResponse, UpdateVideoSourceResponse, VideoSource, VideoSourceDetail,
     VideoSourcesDetailsResponse, VideoSourcesResponse,
 };
 use crate::api::wrapper::{ApiError, ApiResponse, ValidatedJson};
+use crate::bilibili::manga::{MangaContext, comic_into_video_stream, fetch_comic_detail, normalize_comic_id};
 use crate::bilibili::{BiliClient, Collection, CollectionItem, FavoriteList, Submission};
 use crate::config::{PathSafeTemplate, TEMPLATE, VersionedConfig};
 use crate::utils::rule::FieldEvaluatable;
@@ -47,13 +48,15 @@ pub(super) fn router() -> Router {
         .route("/video-sources/favorites", post(insert_favorite))
         .route("/video-sources/collections", post(insert_collection))
         .route("/video-sources/submissions", post(insert_submission))
+        .route("/video-sources/manga", post(insert_manga))
+        .route("/manga/comic", get(get_manga_comic))
 }
 
 /// 列出所有视频来源
 pub async fn get_video_sources(
     Extension(db): Extension<DatabaseConnection>,
 ) -> Result<ApiResponse<VideoSourcesResponse>, ApiError> {
-    let (collection, favorite, submission, mut watch_later) = tokio::try_join!(
+    let (collection, favorite, submission, mut watch_later, manga) = tokio::try_join!(
         collection::Entity::find()
             .select_only()
             .columns([collection::Column::Id, collection::Column::Name])
@@ -75,6 +78,11 @@ pub async fn get_video_sources(
             .column(watch_later::Column::Id)
             .column_as(Expr::value("稍后再看"), "name")
             .into_model::<VideoSource>()
+            .all(&db),
+        manga::Entity::find()
+            .select_only()
+            .columns([manga::Column::Id, manga::Column::Name])
+            .into_model::<VideoSource>()
             .all(&db)
     )?;
     // watch_later 是一个特殊的视频来源，如果不存在则添加一个默认项
@@ -89,6 +97,7 @@ pub async fn get_video_sources(
         favorite,
         submission,
         watch_later,
+        manga,
     }))
 }
 
@@ -96,7 +105,7 @@ pub async fn get_video_sources(
 pub async fn get_video_sources_details(
     Extension(db): Extension<DatabaseConnection>,
 ) -> Result<ApiResponse<VideoSourcesDetailsResponse>, ApiError> {
-    let (mut collections, mut favorites, mut submissions, mut watch_later) = tokio::try_join!(
+    let (mut collections, mut favorites, mut submissions, mut watch_later, mut manga) = tokio::try_join!(
         collection::Entity::find()
             .select_only()
             .columns([
@@ -149,6 +158,19 @@ pub async fn get_video_sources_details(
                 watch_later::Column::LatestRowAt
             ])
             .into_model::<VideoSourceDetail>()
+            .all(&db),
+        manga::Entity::find()
+            .select_only()
+            .columns([
+                manga::Column::Id,
+                manga::Column::Name,
+                manga::Column::Path,
+                manga::Column::Rule,
+                manga::Column::FilterOption,
+                manga::Column::Enabled,
+                manga::Column::LatestRowAt
+            ])
+            .into_model::<VideoSourceDetail>()
             .all(&db)
     )?;
     if watch_later.is_empty() {
@@ -164,7 +186,13 @@ pub async fn get_video_sources_details(
             latest_row_at: None,
         })
     }
-    for sources in [&mut collections, &mut favorites, &mut submissions, &mut watch_later] {
+    for sources in [
+        &mut collections,
+        &mut favorites,
+        &mut submissions,
+        &mut watch_later,
+        &mut manga,
+    ] {
         sources.iter_mut().for_each(|item| {
             if let Some(rule) = &item.rule {
                 item.rule_display = Some(rule.to_string());
@@ -177,6 +205,7 @@ pub async fn get_video_sources_details(
         favorites,
         submissions,
         watch_later,
+        manga,
     }))
 }
 
@@ -188,6 +217,7 @@ pub async fn get_video_sources_default_path(
         "favorites" => "favorite_default_path",
         "collections" => "collection_default_path",
         "submissions" => "submission_default_path",
+        "manga" => "manga_default_path",
         _ => return Err(InnerApiError::BadRequest("Invalid video source type".to_string()).into()),
     };
     let template = TEMPLATE.read();
@@ -250,6 +280,13 @@ pub async fn update_video_source(
             }
             _ActiveModel::Submission(active_model)
         }),
+        "manga" => manga::Entity::find_by_id(id).one(&db).await?.map(|model| {
+            let mut active_model: manga::ActiveModel = model.into();
+            active_model.path = Set(request.path);
+            active_model.enabled = Set(request.enabled);
+            // 漫画不按过滤规则与流设置过滤, 忽略请求中的 rule 和 filter_option, 不写入这两个字段
+            _ActiveModel::Manga(active_model)
+        }),
         "watch_later" => match watch_later::Entity::find_by_id(id).one(&db).await? {
             // 稍后再看需要做特殊处理，get 时如果稍后再看不存在返回的是 id 为 1 的假记录
             // 因此此处可能是更新也可能是插入，做个额外的处理
@@ -288,13 +325,13 @@ pub async fn update_video_source(
         return Err(InnerApiError::NotFound(id).into());
     };
     // rule_display 从待持久化的 active_model 计算：请求未携带 rule 时沿用模型中的已有
-    // 规则，直接取请求值会把「缺失=不更新」误报成「规则已清空」
+    // 规则，直接取请求值会把缺失=不更新误报成规则已清空
     let rule_display = active_model_rule(&active_model).map(|rule| rule.to_string());
     active_model.save(&db).await?;
     Ok(ApiResponse::ok(UpdateVideoSourceResponse { rule_display }))
 }
 
-/// 取出视频源 ActiveModel 的 rule 字段（已包含请求中的更新）：模型转 ActiveModel 时
+/// 取出视频源 ActiveModel 的 rule 字段(已包含请求中的更新)：模型转 ActiveModel 时
 /// 所有字段均为 Set，请求未携带 rule 时即为原有规则，与 save 后回查数据库结果一致
 fn active_model_rule(active_model: &_ActiveModel) -> Option<&Rule> {
     match active_model {
@@ -302,6 +339,7 @@ fn active_model_rule(active_model: &_ActiveModel) -> Option<&Rule> {
         _ActiveModel::Favorite(am) => am.rule.as_ref().as_ref(),
         _ActiveModel::Submission(am) => am.rule.as_ref().as_ref(),
         _ActiveModel::WatchLater(am) => am.rule.as_ref().as_ref(),
+        _ActiveModel::Manga(am) => am.rule.as_ref().as_ref(),
     }
 }
 
@@ -314,10 +352,24 @@ pub async fn remove_video_source(
         "collections" => collection::Entity::find_by_id(id).one(&db).await?.map(Into::into),
         "favorites" => favorite::Entity::find_by_id(id).one(&db).await?.map(Into::into),
         "submissions" => submission::Entity::find_by_id(id).one(&db).await?.map(Into::into),
+        "manga" => manga::Entity::find_by_id(id).one(&db).await?.map(Into::into),
         _ => return Err(InnerApiError::BadRequest("Invalid video source type".to_string()).into()),
     };
     let Some(video_source) = video_source else {
         return Err(InnerApiError::NotFound(id).into());
+    };
+    let manga_staging = match &video_source {
+        VideoSourceEnum::Manga(manga_source) => {
+            let bvids = video::Entity::find()
+                .filter(manga_source.filter_expr())
+                .select_only()
+                .column(video::Column::Bvid)
+                .into_tuple::<String>()
+                .all(&db)
+                .await?;
+            Some((std::path::PathBuf::from(&manga_source.path), bvids))
+        }
+        _ => None,
     };
     let txn = db.begin().await?;
     page::Entity::delete_many()
@@ -339,6 +391,12 @@ pub async fn remove_video_source(
         .await?;
     video_source.delete_from_db(&txn).await?;
     txn.commit().await?;
+    // 删除漫画来源后清理各章节的暂存目录(.pages/<ep_id>), 本地已下载的 CBZ 保留
+    if let Some((series_dir, bvids)) = manga_staging {
+        for bvid in bvids {
+            crate::manga_download::cleanup_staging_dir(&series_dir, &bvid).await;
+        }
+    }
     Ok(ApiResponse::ok(true))
 }
 
@@ -346,6 +404,10 @@ pub async fn evaluate_video_source(
     Path((source_type, id)): Path<(String, i32)>,
     Extension(db): Extension<DatabaseConnection>,
 ) -> Result<ApiResponse<bool>, ApiError> {
+    if source_type == "manga" {
+        // 漫画不按过滤规则跳过章节(对齐 upstream-downstream 行为), 直接成功返回且不修改任何行
+        return Ok(ApiResponse::ok(true));
+    }
     // 找出对应 source 的规则与 video 筛选条件
     let (rule, filter_condition) = match source_type.as_str() {
         "collections" => (
@@ -426,24 +488,60 @@ pub async fn full_sync_video_source(
         "favorites" => favorite::Entity::find_by_id(id).one(&db).await?.map(Into::into),
         "submissions" => submission::Entity::find_by_id(id).one(&db).await?.map(Into::into),
         "watch_later" => watch_later::Entity::find_by_id(id).one(&db).await?.map(Into::into),
+        "manga" => manga::Entity::find_by_id(id).one(&db).await?.map(Into::into),
         _ => return Err(InnerApiError::BadRequest("Invalid video source type".to_string()).into()),
     };
     let Some(video_source) = video_source else {
         return Err(InnerApiError::NotFound(id).into());
     };
-    let credential = &VersionedConfig::get().read().credential;
     let filter_expr = video_source.filter_expr();
-    let (_, video_streams) = video_source.refresh(&bili_client, credential, &db).await?;
-    let all_videos = video_streams
-        .try_collect::<Vec<_>>()
-        .await
-        .context("failed to read all videos from video stream")?;
-    let all_bvids = all_videos.into_iter().map(|v| v.bvid_owned()).collect::<HashSet<_>>();
+    let manga_series_dir = match &video_source {
+        VideoSourceEnum::Manga(manga_source) => Some(std::path::PathBuf::from(&manga_source.path)),
+        _ => None,
+    };
+    let all_bvids: HashSet<String> = if let VideoSourceEnum::Manga(manga_source) = &video_source {
+        // 漫画不按 latest_row_at 截断, 拉取完整作品详情并用包含锁定章节在内的全部章节 ID 做差集,
+        // 同时补插 DB 中尚不存在的章节(含锁定章节, 锁定状态由 is_locked 与 should_download 标记).
+        let credential = VersionedConfig::get().read().credential.clone();
+        let bili_snapshot = bili_client.snapshot()?;
+        let manga_context = MangaContext::new(&bili_snapshot, &credential);
+        let comic = fetch_comic_detail(&manga_source.comic_id.to_string(), &manga_context).await?;
+        let mut metadata_source = manga_source.clone();
+        crate::adapter::refresh_manga_metadata(&mut metadata_source, &comic, &db).await?;
+
+        let all_episode_ids = comic.all_episode_ids();
+        let existing_bvids: HashSet<String> = video::Entity::find()
+            .filter(video_source.filter_expr())
+            .select_only()
+            .column(video::Column::Bvid)
+            .into_tuple::<String>()
+            .all(&db)
+            .await?
+            .into_iter()
+            .collect();
+        let missing_bvids: HashSet<String> = all_episode_ids.difference(&existing_bvids).cloned().collect();
+        if !missing_bvids.is_empty() {
+            let missing_videos = comic_into_video_stream(comic.clone(), Some(missing_bvids))
+                .try_collect::<Vec<_>>()
+                .await
+                .context("failed to build missing manga episode stream")?;
+            crate::utils::model::create_videos(missing_videos, &video_source, &db).await?;
+        }
+        all_episode_ids
+    } else {
+        let credential = &VersionedConfig::get().read().credential;
+        let (_, video_streams) = video_source.refresh(&bili_client, credential, &db).await?;
+        let all_videos = video_streams
+            .try_collect::<Vec<_>>()
+            .await
+            .context("failed to read all videos from video stream")?;
+        all_videos.into_iter().map(|v| v.bvid_owned()).collect::<HashSet<_>>()
+    };
     let videos_to_remove = video::Entity::find()
         .filter(video::Column::Bvid.is_not_in(all_bvids).and(filter_expr))
         .select_only()
-        .columns([video::Column::Id, video::Column::Path])
-        .into_tuple::<(i32, String)>()
+        .columns([video::Column::Id, video::Column::Path, video::Column::Bvid])
+        .into_tuple::<(i32, String, String)>()
         .all(&db)
         .await?;
     if videos_to_remove.is_empty() {
@@ -453,7 +551,14 @@ pub async fn full_sync_video_source(
         }));
     }
     let remove_count = videos_to_remove.len();
-    let (video_ids, video_paths): (Vec<i32>, Vec<String>) = videos_to_remove.into_iter().unzip();
+    let mut video_ids = Vec::with_capacity(remove_count);
+    let mut video_paths = Vec::with_capacity(remove_count);
+    let mut video_bvids = Vec::with_capacity(remove_count);
+    for (id, path, bvid) in videos_to_remove {
+        video_ids.push(id);
+        video_paths.push(path);
+        video_bvids.push(bvid);
+    }
     let txn = db.begin().await?;
     page::Entity::delete_many()
         .filter(page::Column::VideoId.is_in(video_ids.iter().copied()))
@@ -464,6 +569,13 @@ pub async fn full_sync_video_source(
         .exec(&txn)
         .await?;
     txn.commit().await?;
+    // 被移除章节的暂存目录无论是否删除本地 CBZ 都一并清理
+    if let Some(series_dir) = manga_series_dir.as_ref() {
+        for bvid in &video_bvids {
+            crate::manga_download::cleanup_staging_dir(series_dir, bvid).await;
+        }
+    }
+    let is_manga = manga_series_dir.is_some();
     let warnings = if request.delete_local {
         let tasks = video_paths
             .into_iter()
@@ -472,9 +584,24 @@ pub async fn full_sync_video_source(
                     None
                 } else {
                     Some(async move {
-                        tokio::fs::remove_dir_all(&path)
-                            .await
-                            .with_context(|| format!("failed to remove {path}"))?;
+                        if is_manga {
+                            let meta = tokio::fs::metadata(&path)
+                                .await
+                                .with_context(|| format!("failed to inspect {path}"))?;
+                            if meta.is_dir() {
+                                tokio::fs::remove_dir_all(&path)
+                                    .await
+                                    .with_context(|| format!("failed to remove {path}"))?;
+                            } else {
+                                tokio::fs::remove_file(&path)
+                                    .await
+                                    .with_context(|| format!("failed to remove {path}"))?;
+                            }
+                        } else {
+                            tokio::fs::remove_dir_all(&path)
+                                .await
+                                .with_context(|| format!("failed to remove {path}"))?;
+                        }
                         Result::<_, anyhow::Error>::Ok(())
                     })
                 }
@@ -567,4 +694,336 @@ pub async fn insert_submission(
     .exec(&db)
     .await?;
     Ok(ApiResponse::ok(true))
+}
+
+/// 解析并校验漫画 ID / 链接, 返回规范化的数字 comic_id
+fn parse_comic_id(raw: &str) -> Result<i64, ApiError> {
+    let trimmed = raw.trim();
+    if let Ok(id) = trimmed.parse::<i64>()
+        && id > 0
+    {
+        return Ok(id);
+    }
+    let normalized = normalize_comic_id(trimmed);
+    normalized
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| InnerApiError::BadRequest("无效的漫画 ID 或链接".to_string()).into())
+}
+
+/// 预览漫画作品信息(添加漫画源前的校验与展示)
+pub async fn get_manga_comic(
+    Extension(bili_client): Extension<Arc<BiliClient>>,
+    Query(params): Query<MangaComicRequest>,
+) -> Result<ApiResponse<MangaComicResponse>, ApiError> {
+    let comic_id = parse_comic_id(&params.comic_id)?;
+    let credential = VersionedConfig::get().read().credential.clone();
+    let bili_snapshot = bili_client.snapshot()?;
+    let manga_context = MangaContext::new(&bili_snapshot, &credential);
+    let comic = fetch_comic_detail(&comic_id.to_string(), &manga_context).await?;
+    let free_episode_count = comic.episodes.iter().filter(|episode| !episode.is_locked).count();
+    Ok(ApiResponse::ok(MangaComicResponse {
+        comic_id: comic_id.to_string(),
+        title: comic.title,
+        author: comic.author,
+        intro: comic.intro,
+        cover: comic.cover,
+        is_finish: comic.is_finish,
+        episode_count: comic.episodes.len(),
+        free_episode_count,
+    }))
+}
+
+/// 新增漫画订阅
+pub async fn insert_manga(
+    Extension(db): Extension<DatabaseConnection>,
+    Extension(bili_client): Extension<Arc<BiliClient>>,
+    ValidatedJson(request): ValidatedJson<InsertMangaRequest>,
+) -> Result<ApiResponse<bool>, ApiError> {
+    let comic_id = parse_comic_id(&request.comic_id)?;
+    if manga::Entity::find()
+        .filter(manga::Column::ComicId.eq(comic_id))
+        .one(&db)
+        .await?
+        .is_some()
+    {
+        return Err(InnerApiError::BadRequest("该漫画源已存在".to_string()).into());
+    }
+    let credential = VersionedConfig::get().read().credential.clone();
+    let bili_snapshot = bili_client.snapshot()?;
+    let manga_context = MangaContext::new(&bili_snapshot, &credential);
+    let comic = fetch_comic_detail(&comic_id.to_string(), &manga_context).await?;
+    // 并发添加同一漫画时用 ON CONFLICT (comic_id) DO NOTHING 兜底, 冲突时返回 400 而不是 500
+    let result = manga::Entity::insert(manga::ActiveModel {
+        comic_id: Set(comic_id),
+        name: Set(comic.title),
+        path: Set(request.path),
+        enabled: Set(false),
+        ..Default::default()
+    })
+    .on_conflict(
+        sea_orm::sea_query::OnConflict::column(manga::Column::ComicId)
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec_without_returning(&db)
+    .await?;
+    if result == 0 {
+        return Err(InnerApiError::BadRequest("该漫画源已存在".to_string()).into());
+    }
+    Ok(ApiResponse::ok(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::response::IntoResponse;
+    use bili_sync_entity::rule::{Condition, RuleTarget};
+
+    use super::*;
+
+    fn base_video_active_model() -> video::ActiveModel {
+        video::ActiveModel {
+            id: sea_orm::ActiveValue::NotSet,
+            created_at: sea_orm::ActiveValue::NotSet,
+            ..video::Model::default().into()
+        }
+    }
+    use crate::bilibili::FilterOption;
+
+    async fn setup_db(name: &str) -> (std::path::PathBuf, DatabaseConnection) {
+        let dir = std::env::temp_dir().join(format!(
+            "bili-sync-vs-api-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let db = crate::database::setup_database(&crate::database::database_url(&dir.join("test.sqlite")))
+            .await
+            .unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn parse_comic_id_accepts_digits_and_mc_links() {
+        assert_eq!(parse_comic_id("25969").unwrap(), 25969);
+        assert_eq!(parse_comic_id("mc25969").unwrap(), 25969);
+        assert_eq!(
+            parse_comic_id("https://manga.bilibili.com/detail/mc25969?from=search").unwrap(),
+            25969
+        );
+        assert!(parse_comic_id("").is_err());
+        assert!(parse_comic_id("not-a-comic").is_err());
+        assert!(parse_comic_id("mcabc").is_err());
+        assert!(parse_comic_id("0").is_err());
+        assert!(parse_comic_id("-1").is_err());
+    }
+
+    #[tokio::test]
+    async fn insert_manga_rejects_invalid_id_before_network() {
+        let (dir, db) = setup_db("insert-invalid").await;
+        let bili_client = Arc::new(BiliClient::new());
+        for invalid in ["", "abc", "mcxyz", "0"] {
+            let result = insert_manga(
+                Extension(db.clone()),
+                Extension(bili_client.clone()),
+                ValidatedJson(InsertMangaRequest {
+                    comic_id: invalid.to_string(),
+                    path: dir.to_string_lossy().to_string(),
+                }),
+            )
+            .await;
+            let Err(err) = result else {
+                panic!("invalid comic_id {invalid} should be rejected");
+            };
+            let resp = err.into_response();
+            assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST, "input: {invalid}");
+        }
+        let count = manga::Entity::find().count(&db).await.unwrap();
+        assert_eq!(count, 0);
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn update_manga_ignores_rule_and_filter_option() {
+        let (dir, db) = setup_db("update-rule").await;
+        let source = manga::Entity::insert(manga::ActiveModel {
+            comic_id: Set(25969),
+            name: Set("测试漫画".to_string()),
+            path: Set(dir.to_string_lossy().to_string()),
+            enabled: Set(false),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        let manga_id = source.last_insert_id;
+
+        let rule = Rule(vec![vec![RuleTarget::Title(Condition::Contains("奇幻".to_string()))]]);
+        let new_path = dir.join("new-path").to_string_lossy().to_string();
+        update_video_source(
+            Path(("manga".to_string(), manga_id)),
+            Extension(db.clone()),
+            ValidatedJson(UpdateVideoSourceRequest {
+                path: new_path.clone(),
+                enabled: true,
+                rule: Some(Some(rule)),
+                filter_option: Some(Some(FilterOption::default())),
+                use_dynamic_api: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let reloaded = manga::Entity::find_by_id(manga_id).one(&db).await.unwrap().unwrap();
+        assert_eq!(reloaded.path, new_path);
+        assert!(reloaded.enabled);
+        assert!(reloaded.rule.is_none(), "manga rule must not be written");
+        assert!(
+            reloaded.filter_option.is_none(),
+            "manga filter_option must not be written"
+        );
+
+        // 详情列表包含 manga 源, 且未扫描时 latest_row_at 显示为 None
+        let details = get_video_sources_details(Extension(db.clone())).await.unwrap();
+        let json = serde_json::to_value(details).unwrap();
+        let manga_list = json["data"]["manga"].as_array().unwrap();
+        assert_eq!(manga_list.len(), 1);
+        assert_eq!(manga_list[0]["path"], serde_json::json!(new_path));
+        assert_eq!(manga_list[0]["latest_row_at"], serde_json::Value::Null);
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn evaluate_manga_never_modifies_should_download() {
+        let (dir, db) = setup_db("evaluate-noop").await;
+        let rule = Rule(vec![vec![RuleTarget::Title(Condition::Contains(
+            "绝不匹配".to_string(),
+        ))]]);
+        let source = manga::Entity::insert(manga::ActiveModel {
+            comic_id: Set(25970),
+            name: Set("测试漫画".to_string()),
+            path: Set(dir.to_string_lossy().to_string()),
+            rule: Set(Some(rule)),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        let manga_id = source.last_insert_id;
+        let mut keep_ids = Vec::new();
+        for (bvid, should) in [("3001", true), ("3002", false)] {
+            let res = video::Entity::insert(video::ActiveModel {
+                bvid: Set(bvid.to_string()),
+                name: Set("测试漫画 第1话".to_string()),
+                manga_id: Set(Some(manga_id)),
+                should_download: Set(should),
+                category: Set(2),
+                valid: Set(true),
+                ..base_video_active_model()
+            })
+            .exec(&db)
+            .await
+            .unwrap();
+            keep_ids.push((res.last_insert_id, should));
+        }
+
+        evaluate_video_source(Path(("manga".to_string(), manga_id)), Extension(db.clone()))
+            .await
+            .unwrap();
+
+        for (id, expected) in keep_ids {
+            let row = video::Entity::find_by_id(id).one(&db).await.unwrap().unwrap();
+            assert_eq!(row.should_download, expected, "should_download must stay unchanged");
+        }
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn remove_manga_cleans_staging_but_keeps_cbz() {
+        let (dir, db) = setup_db("remove-manga").await;
+        let series_dir = dir.join("manga-series");
+        let source = manga::Entity::insert(manga::ActiveModel {
+            comic_id: Set(25971),
+            name: Set("测试漫画".to_string()),
+            path: Set(series_dir.to_string_lossy().to_string()),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        let manga_id = source.last_insert_id;
+        let inserted = video::Entity::insert(video::ActiveModel {
+            bvid: Set("3001".to_string()),
+            name: Set("测试漫画 第1话".to_string()),
+            manga_id: Set(Some(manga_id)),
+            should_download: Set(true),
+            category: Set(2),
+            valid: Set(true),
+            ..base_video_active_model()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        let video_id = inserted.last_insert_id;
+        page::Entity::insert(page::ActiveModel {
+            video_id: Set(video_id),
+            cid: Set(1),
+            pid: Set(1),
+            name: Set("第1页".to_string()),
+            duration: Set(0),
+            download_status: Set(0),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+
+        // 删除漫画源会清理 video/page 行与暂存目录, 但不删除本地 CBZ
+        let staging = series_dir.join(".pages").join("3001");
+        tokio::fs::create_dir_all(&staging).await.unwrap();
+        tokio::fs::write(staging.join("0001.jpg"), b"\xff\xd8\xff")
+            .await
+            .unwrap();
+        let cbz_file = series_dir.join("keep.cbz");
+        tokio::fs::write(&cbz_file, b"cbz").await.unwrap();
+        video::Entity::update_many()
+            .col_expr(video::Column::Path, Expr::value(cbz_file.to_string_lossy().to_string()))
+            .filter(video::Column::Id.eq(video_id))
+            .exec(&db)
+            .await
+            .unwrap();
+
+        remove_video_source(Path(("manga".to_string(), manga_id)), Extension(db.clone()))
+            .await
+            .unwrap();
+
+        assert!(manga::Entity::find_by_id(manga_id).one(&db).await.unwrap().is_none());
+        assert!(
+            video::Entity::find()
+                .filter(video::Column::MangaId.eq(manga_id))
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            page::Entity::find()
+                .filter(page::Column::VideoId.eq(video_id))
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!staging.exists(), "staging dir should be cleaned up");
+        assert!(cbz_file.exists(), "local cbz should be kept on remove");
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }

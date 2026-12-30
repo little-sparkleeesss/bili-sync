@@ -24,6 +24,7 @@ pub async fn filter_unfilled_videos(
                 .and(video::Column::DownloadStatus.eq(0))
                 .and(video::Column::Category.eq(2))
                 .and(video::Column::SinglePage.is_null())
+                .and(video::Column::IsLocked.eq(false))
                 .and(additional_expr),
         )
         .all(conn)
@@ -44,6 +45,7 @@ pub async fn filter_unhandled_video_pages(
                 .and(video::Column::Category.eq(2))
                 .and(video::Column::SinglePage.is_not_null())
                 .and(video::Column::ShouldDownload.eq(true))
+                .and(video::Column::IsLocked.eq(false))
                 .and(additional_expr),
         )
         .find_with_related(page::Entity)
@@ -122,6 +124,8 @@ pub async fn update_video_detail_models(videos: Vec<video::Model>, connection: &
         video::Column::ShouldDownload,
         video::Column::Tags,
         video::Column::SinglePage,
+        video::Column::EpisodeNumber,
+        video::Column::IsLocked,
     ];
     let video_count = videos.len();
     // SQLite 使用 ? 占位符；PostgreSQL 使用 $n 占位符，且需要为 VALUES 各列显式标注类型
@@ -183,16 +187,22 @@ pub async fn update_video_detail_models(videos: Vec<video::Model>, connection: &
 fn pg_param_type(column: video::Column) -> &'static str {
     use video::Column;
     match column {
-        Column::Id | Column::CollectionId | Column::FavoriteId | Column::WatchLaterId | Column::SubmissionId => "int",
+        Column::Id
+        | Column::CollectionId
+        | Column::FavoriteId
+        | Column::WatchLaterId
+        | Column::SubmissionId
+        | Column::MangaId => "int",
         Column::UpperId => "bigint",
         Column::UpperName | Column::UpperFace => "text",
         Column::Staff => "json", // 与迁移中 json_null 定义的列类型保持一致
         Column::Name | Column::Bvid | Column::Intro | Column::Cover => "text",
         Column::Ctime | Column::Pubtime | Column::Favtime => "timestamp",
         Column::DownloadStatus => "bigint",
-        Column::Valid | Column::ShouldDownload => "bool",
+        Column::Valid | Column::ShouldDownload | Column::IsLocked => "bool",
         Column::Tags => "jsonb",
         Column::SinglePage => "bool",
+        Column::EpisodeNumber => "int",
         _ => unreachable!("列 {} 不参与批量更新，新增列时请在此补充 PG 参数类型", column.as_str()),
     }
 }
@@ -215,7 +225,12 @@ pub async fn update_videos_model(videos: Vec<video::Model>, connection: &Databas
     Insert::<video::ActiveModel>::many(videos)
         .on_conflict(
             OnConflict::column(video::Column::Id)
-                .update_columns([video::Column::DownloadStatus, video::Column::Path, video::Column::Tags])
+                .update_columns([
+                    video::Column::DownloadStatus,
+                    video::Column::Path,
+                    video::Column::Tags,
+                    video::Column::SinglePage,
+                ])
                 .to_owned(),
         )
         .exec(connection)
@@ -242,7 +257,7 @@ pub async fn update_pages_model(pages: Vec<page::Model>, connection: &DatabaseCo
 
 /// 获取所有已经启用的视频源
 pub async fn get_enabled_video_sources(connection: &DatabaseConnection) -> Result<Vec<VideoSourceEnum>> {
-    let (favorite, watch_later, submission, collection) = tokio::try_join!(
+    let (favorite, watch_later, submission, collection, manga) = tokio::try_join!(
         favorite::Entity::find()
             .filter(favorite::Column::Enabled.eq(true))
             .all(connection),
@@ -255,12 +270,17 @@ pub async fn get_enabled_video_sources(connection: &DatabaseConnection) -> Resul
         collection::Entity::find()
             .filter(collection::Column::Enabled.eq(true))
             .all(connection),
+        manga::Entity::find()
+            .filter(manga::Column::Enabled.eq(true))
+            .all(connection),
     )?;
-    let mut sources = Vec::with_capacity(favorite.len() + watch_later.len() + submission.len() + collection.len());
+    let mut sources =
+        Vec::with_capacity(favorite.len() + watch_later.len() + submission.len() + collection.len() + manga.len());
     sources.extend(favorite.into_iter().map(VideoSourceEnum::from));
     sources.extend(watch_later.into_iter().map(VideoSourceEnum::from));
     sources.extend(submission.into_iter().map(VideoSourceEnum::from));
     sources.extend(collection.into_iter().map(VideoSourceEnum::from));
+    sources.extend(manga.into_iter().map(VideoSourceEnum::from));
     // 此处将视频源随机打乱顺序，从概率上确保每个视频源都有机会优先执行，避免后面视频源的长期饥饿问题
     sources.shuffle(&mut rand::rng());
     Ok(sources)
