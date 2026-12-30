@@ -402,6 +402,10 @@
 							<Label for="submission-default-path">UP 主投稿快捷订阅路径模板</Label>
 							<Input id="submission-default-path" bind:value={formData.submission_default_path} />
 						</div>
+						<div class="space-y-2">
+							<Label for="manga-default-path">漫画快捷订阅路径模板</Label>
+							<Input id="manga-default-path" bind:value={formData.manga_default_path} />
+						</div>
 					</div>
 
 					<Separator />

@@ -13,7 +13,9 @@ import type {
 	QrcodeGenerateResponse as GenerateQrcodeResponse,
 	InsertCollectionRequest,
 	InsertFavoriteRequest,
+	InsertMangaRequest,
 	InsertSubmissionRequest,
+	MangaComicResponse,
 	Notifier,
 	QrcodePollResponse as PollQrcodeResponse,
 	ResetFilteredVideosResponse,
@@ -237,6 +239,14 @@ class ApiClient {
 		return this.post<boolean>('/video-sources/submissions', request);
 	}
 
+	async insertManga(request: InsertMangaRequest): Promise<ApiResponse<boolean>> {
+		return this.post<boolean>('/video-sources/manga', request);
+	}
+
+	async getMangaComic(comicId: string): Promise<ApiResponse<MangaComicResponse>> {
+		return this.get<MangaComicResponse>('/manga/comic', { comic_id: comicId });
+	}
+
 	async getVideoSourcesDetails(): Promise<ApiResponse<VideoSourcesDetailsResponse>> {
 		return this.get<VideoSourcesDetailsResponse>('/video-sources/details');
 	}
@@ -333,6 +343,8 @@ const api = {
 	insertFavorite: (request: InsertFavoriteRequest) => apiClient.insertFavorite(request),
 	insertCollection: (request: InsertCollectionRequest) => apiClient.insertCollection(request),
 	insertSubmission: (request: InsertSubmissionRequest) => apiClient.insertSubmission(request),
+	insertManga: (request: InsertMangaRequest) => apiClient.insertManga(request),
+	getMangaComic: (comicId: string) => apiClient.getMangaComic(comicId),
 	getVideoSourcesDetails: () => apiClient.getVideoSourcesDetails(),
 	updateVideoSource: (type: string, id: number, request: UpdateVideoSourceRequest) =>
 		apiClient.updateVideoSource(type, id, request),

@@ -11,25 +11,29 @@
 	import type { StatusUpdate, UpdateFilteredVideoStatusRequest } from '$lib/types';
 	import { toast } from 'svelte-sonner';
 
+	// 默认的视频 / 分页任务名称（与后端 VideoStatus / PageStatus 对应）
+	const defaultVideoTaskNames = ['视频封面', '视频信息', 'UP 主头像', 'UP 主信息', '分页下载'];
+	const defaultPageTaskNames = ['视频封面', '视频内容', '视频信息', '视频弹幕', '视频字幕'];
+
 	let {
 		open = $bindable(false),
 		hasFilters = false,
 		loading = false,
 		filterDescriptionParts = [],
+		taskNames = defaultVideoTaskNames,
+		pageTaskNames = defaultPageTaskNames,
+		scope = 'video',
 		onsubmit
 	}: {
 		open?: boolean;
 		hasFilters?: boolean;
 		loading?: boolean;
 		filterDescriptionParts?: string[];
+		taskNames?: string[];
+		pageTaskNames?: string[];
+		scope?: 'video' | 'manga' | 'mixed';
 		onsubmit: (request: UpdateFilteredVideoStatusRequest) => void;
 	} = $props();
-
-	// 视频任务名称（与后端 VideoStatus 对应）
-	const videoTaskNames = ['视频封面', '视频信息', 'UP 主头像', 'UP 主信息', '分页下载'];
-
-	// 分页任务名称（与后端 PageStatus 对应）
-	const pageTaskNames = ['视频封面', '视频内容', '视频信息', '视频弹幕', '视频字幕'];
 
 	// 状态选项：null 表示未选择，0 表示未开始，7 表示已完成
 	type StatusValue = null | 0 | 7;
@@ -77,7 +81,7 @@
 		// 添加视频更新
 		const videoUpdates: StatusUpdate[] = [];
 		videoStatuses.forEach((status, index) => {
-			if (status !== null) {
+			if (status !== null && taskNames[index] !== '-') {
 				videoUpdates.push({
 					status_index: index,
 					status_value: status
@@ -91,7 +95,7 @@
 		// 添加分页更新
 		const pageUpdates: StatusUpdate[] = [];
 		pageStatuses.forEach((status, index) => {
-			if (status !== null) {
+			if (status !== null && pageTaskNames[index] !== '-') {
 				pageUpdates.push({
 					status_index: index,
 					status_value: status
@@ -100,6 +104,12 @@
 		});
 		if (pageUpdates.length > 0) {
 			request.page_updates = pageUpdates;
+		}
+
+		// 非纯漫画筛选下，任务标签按普通视频语义展示；通知后端跳过列表中混入的漫画行，
+		// 避免通用标签（如 index 4 的「分页下载」）被解释成漫画的「章节下载」。
+		if (scope !== 'manga') {
+			request.exclude_manga = true;
 		}
 
 		return request;
@@ -151,6 +161,11 @@
 				<div class="leading-relaxed text-orange-600">
 					⚠️ 仅当分页下载状态不是"已完成"时，程序才会尝试执行分页下载。
 				</div>
+				{#if scope === 'mixed'}
+					<div class="leading-relaxed text-orange-600">
+						当前包含漫画章节：为避免任务含义混淆，本次批量修改仅作用于普通视频（跳过漫画章节/页面）。如需修改漫画章节或页面状态，请在上方「来源」中筛选具体的漫画源后再操作。
+					</div>
+				{/if}
 			</SheetDescription>
 		</SheetHeader>
 
@@ -158,12 +173,15 @@
 			<div class="space-y-6 py-2">
 				<!-- 视频状态编辑 -->
 				<div>
-					<h3 class="mb-4 text-base font-medium">视频状态</h3>
+					<h3 class="mb-4 text-base font-medium">
+						{scope === 'manga' ? '章节状态' : '视频状态'}
+					</h3>
 					<div class="bg-card rounded-lg border p-4">
 						<div class="space-y-3">
-							{#each videoTaskNames as taskName, index (index)}
+							{#each taskNames as taskName, index (index)}
 								{@const statusInfo = getStatusInfo(videoStatuses[index])}
 								{@const isModified = videoStatuses[index] !== null}
+								{@const taskDisabled = loading || taskName === '-'}
 								<div
 									class="bg-background hover:bg-muted/30 flex items-center justify-between rounded-md border p-3 transition-colors {isModified
 										? 'border-blue-200 ring-2 ring-blue-500/20'
@@ -195,7 +213,7 @@
 												variant="ghost"
 												size="sm"
 												onclick={() => resetVideoStatus(index)}
-												disabled={loading}
+												disabled={taskDisabled}
 												class="h-7 min-w-[60px] cursor-pointer px-3 text-xs text-gray-600 hover:bg-gray-100"
 												title="恢复到原始状态"
 											>
@@ -206,7 +224,7 @@
 											variant={videoStatuses[index] === 0 ? 'default' : 'outline'}
 											size="sm"
 											onclick={() => setVideoStatus(index, 0)}
-											disabled={loading}
+											disabled={taskDisabled}
 											class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {videoStatuses[index] ===
 											0
 												? 'border-yellow-600 bg-yellow-600 font-medium text-white hover:bg-yellow-700'
@@ -218,7 +236,7 @@
 											variant={videoStatuses[index] === 7 ? 'default' : 'outline'}
 											size="sm"
 											onclick={() => setVideoStatus(index, 7)}
-											disabled={loading}
+											disabled={taskDisabled}
 											class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {videoStatuses[index] ===
 											7
 												? 'border-emerald-600 bg-emerald-600 font-medium text-white hover:bg-emerald-700'
@@ -235,12 +253,15 @@
 
 				<!-- 分页状态编辑 -->
 				<div>
-					<h3 class="mb-4 text-base font-medium">分页状态</h3>
+					<h3 class="mb-4 text-base font-medium">
+						{scope === 'manga' ? '漫画页面状态' : '分页状态'}
+					</h3>
 					<div class="bg-card rounded-lg border p-4">
 						<div class="space-y-3">
 							{#each pageTaskNames as taskName, index (index)}
 								{@const statusInfo = getStatusInfo(pageStatuses[index])}
 								{@const isModified = pageStatuses[index] !== null}
+								{@const taskDisabled = loading || taskName === '-'}
 								<div
 									class="bg-background hover:bg-muted/30 flex items-center justify-between rounded-md border p-3 transition-colors {isModified
 										? 'border-blue-200 ring-2 ring-blue-500/20'
@@ -272,7 +293,7 @@
 												variant="ghost"
 												size="sm"
 												onclick={() => resetPageStatus(index)}
-												disabled={loading}
+												disabled={taskDisabled}
 												class="h-7 min-w-[60px] cursor-pointer px-3 text-xs text-gray-600 hover:bg-gray-100"
 												title="恢复到原始状态"
 											>
@@ -283,7 +304,7 @@
 											variant={pageStatuses[index] === 0 ? 'default' : 'outline'}
 											size="sm"
 											onclick={() => setPageStatus(index, 0)}
-											disabled={loading}
+											disabled={taskDisabled}
 											class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {pageStatuses[index] === 0
 												? 'border-yellow-600 bg-yellow-600 font-medium text-white hover:bg-yellow-700'
 												: 'hover:border-yellow-400 hover:bg-yellow-50 hover:text-yellow-700'}"
@@ -294,7 +315,7 @@
 											variant={pageStatuses[index] === 7 ? 'default' : 'outline'}
 											size="sm"
 											onclick={() => setPageStatus(index, 7)}
-											disabled={loading}
+											disabled={taskDisabled}
 											class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {pageStatuses[index] === 7
 												? 'border-emerald-600 bg-emerald-600 font-medium text-white hover:bg-emerald-700'
 												: 'hover:border-emerald-400 hover:bg-emerald-50 hover:text-emerald-700'}"

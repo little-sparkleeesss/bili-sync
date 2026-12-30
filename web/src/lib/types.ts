@@ -13,6 +13,7 @@ export interface VideosRequest {
 	favorite?: number;
 	submission?: number;
 	watch_later?: number;
+	manga?: number;
 	query?: string;
 	status_filter?: 'failed' | 'succeeded' | 'waiting';
 	validation_filter?: 'skipped' | 'invalid' | 'normal';
@@ -32,6 +33,7 @@ export interface VideoSourcesResponse {
 	favorite: VideoSource[];
 	submission: VideoSource[];
 	watch_later: VideoSource[];
+	manga: VideoSource[];
 }
 
 export interface VideoInfo {
@@ -41,11 +43,13 @@ export interface VideoInfo {
 	upper_name: string;
 	valid: boolean;
 	should_download: boolean;
+	is_locked?: boolean;
 	download_status: [number, number, number, number, number];
 	collection_id?: number;
 	favorite_id?: number;
 	submission_id?: number;
 	watch_later_id?: number;
+	manga_id?: number;
 }
 
 export interface VideosResponse {
@@ -128,6 +132,7 @@ export interface UpdateFilteredVideoStatusRequest {
 	favorite?: number;
 	submission?: number;
 	watch_later?: number;
+	manga?: number;
 	query?: string;
 	status_filter?: 'failed' | 'succeeded' | 'waiting';
 	validation_filter?: 'skipped' | 'invalid' | 'normal';
@@ -135,6 +140,7 @@ export interface UpdateFilteredVideoStatusRequest {
 	created_to?: string;
 	video_updates?: StatusUpdate[];
 	page_updates?: StatusUpdate[];
+	exclude_manga?: boolean;
 }
 
 export interface ResetVideoStatusRequest {
@@ -146,6 +152,7 @@ export interface ResetFilteredVideoStatusRequest {
 	favorite?: number;
 	submission?: number;
 	watch_later?: number;
+	manga?: number;
 	query?: string;
 	status_filter?: 'failed' | 'succeeded' | 'waiting';
 	validation_filter?: 'skipped' | 'invalid' | 'normal';
@@ -214,6 +221,22 @@ export interface InsertSubmissionRequest {
 	path: string;
 }
 
+export interface InsertMangaRequest {
+	comic_id: string;
+	path: string;
+}
+
+export interface MangaComicResponse {
+	comic_id: string;
+	title: string;
+	author: string;
+	intro: string;
+	cover: string;
+	is_finish: boolean;
+	episode_count: number;
+	free_episode_count: number;
+}
+
 export interface Condition<T> {
 	operator: string;
 	value: T | T[];
@@ -244,6 +267,7 @@ export interface VideoSourcesDetailsResponse {
 	favorites: VideoSourceDetail[];
 	submissions: VideoSourceDetail[];
 	watch_later: VideoSourceDetail[];
+	manga: VideoSourceDetail[];
 }
 
 export interface UpdateVideoSourceRequest {
@@ -361,6 +385,7 @@ export interface Config {
 	favorite_default_path: string;
 	collection_default_path: string;
 	submission_default_path: string;
+	manga_default_path: string;
 	interval: Trigger;
 	upper_path: string;
 	nfo_time_type: string;
@@ -382,6 +407,7 @@ export interface DashBoardResponse {
 	enabled_collections: number;
 	enabled_submissions: number;
 	enable_watch_later: boolean;
+	enabled_manga: number;
 	videos_by_day: DayCountPair[];
 }
 

@@ -13,6 +13,7 @@
 	import CloudDownloadIcon from '@lucide/svelte/icons/cloud-download';
 	import api from '$lib/api';
 	import type { DashBoardResponse, SysInfo, ApiError, TaskStatus } from '$lib/types';
+	import BookOpenIcon from '@lucide/svelte/icons/book-open';
 	import CalendarIcon from '@lucide/svelte/icons/calendar';
 	import CircleCheckBigIcon from '@lucide/svelte/icons/circle-check-big';
 	import ClockIcon from '@lucide/svelte/icons/clock';
@@ -238,6 +239,13 @@
 								<Badge variant="outline">
 									{dashboardData.enable_watch_later ? '启用' : '禁用'}
 								</Badge>
+							</div>
+							<div class="flex items-center justify-between">
+								<div class="flex items-center gap-2">
+									<BookOpenIcon class="text-muted-foreground h-4 w-4" />
+									<span class="text-sm">漫画</span>
+								</div>
+								<Badge variant="outline">{dashboardData.enabled_manga}</Badge>
 							</div>
 						</div>
 					{:else}

@@ -12,25 +12,27 @@
 	import type { VideoInfo, PageInfo, StatusUpdate, UpdateVideoStatusRequest } from '$lib/types';
 	import { toast } from 'svelte-sonner';
 
+	// 默认的视频 / 分页任务名称（与后端 VideoStatus / PageStatus 对应）
+	const defaultVideoTaskNames = ['视频封面', '视频信息', 'UP 主头像', 'UP 主信息', '分页下载'];
+	const defaultPageTaskNames = ['视频封面', '视频内容', '视频信息', '视频弹幕', '视频字幕'];
+
 	let {
 		open = $bindable(false),
 		video,
 		pages = [],
 		loading = false,
+		taskNames = defaultVideoTaskNames,
+		pageTaskNames = defaultPageTaskNames,
 		onsubmit
 	}: {
 		open?: boolean;
 		video: VideoInfo;
 		pages?: PageInfo[];
 		loading?: boolean;
+		taskNames?: string[];
+		pageTaskNames?: string[];
 		onsubmit: (request: UpdateVideoStatusRequest) => void;
 	} = $props();
-
-	// 视频任务名称（与后端 VideoStatus 对应）
-	const videoTaskNames = ['视频封面', '视频信息', 'UP 主头像', 'UP 主信息', '分页下载'];
-
-	// 分页任务名称（与后端 PageStatus 对应）
-	const pageTaskNames = ['视频封面', '视频内容', '视频信息', '视频弹幕', '视频字幕'];
 
 	let videoStatuses = $state<number[]>([]);
 	let pageStatuses = $state<Record<number, number[]>>({});
@@ -122,6 +124,8 @@
 
 		request.video_updates = [];
 		videoStatuses.forEach((status, index) => {
+			// 漫画未使用的子任务以 '-' 占位，不允许也不会提交修改
+			if (taskNames[index] === '-') return;
 			if (status !== originalVideoStatuses[index]) {
 				request.video_updates!.push({
 					status_index: index,
@@ -136,6 +140,7 @@
 			const updates: StatusUpdate[] = [];
 
 			currentStatuses.forEach((status, index) => {
+				if (pageTaskNames[index] === '-') return;
 				if (status !== originalStatuses[index]) {
 					updates.push({
 						status_index: index,
@@ -187,14 +192,14 @@
 					<h3 class="mb-4 text-base font-medium">视频状态</h3>
 					<div class="bg-card rounded-lg border p-4">
 						<div class="space-y-3">
-							{#each videoTaskNames as taskName, index (index)}
+							{#each taskNames as taskName, index (index)}
 								<StatusTaskCard
 									{taskName}
 									currentStatus={videoStatuses[index] ?? 0}
 									originalStatus={originalVideoStatuses[index] ?? 0}
 									onStatusChange={(newStatus) => handleVideoStatusChange(index, newStatus)}
 									onReset={() => resetVideoTask(index)}
-									disabled={loading}
+									disabled={loading || taskName === '-'}
 								/>
 							{/each}
 						</div>
@@ -220,7 +225,7 @@
 												onStatusChange={(newStatus) =>
 													handlePageStatusChange(page.id, index, newStatus)}
 												onReset={() => resetPageTask(page.id, index)}
-												disabled={loading}
+												disabled={loading || taskName === '-'}
 											/>
 										{/each}
 									</div>

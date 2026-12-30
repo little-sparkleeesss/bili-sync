@@ -7,6 +7,7 @@
 	import { Checkbox } from '$lib/components/ui/checkbox/index.js';
 	import { Label } from '$lib/components/ui/label/index.js';
 	import type { VideoInfo } from '$lib/types';
+	import BookOpenIcon from '@lucide/svelte/icons/book-open';
 	import BrushCleaningIcon from '@lucide/svelte/icons/brush-cleaning';
 	import ClockIcon from '@lucide/svelte/icons/clock';
 	import EllipsisIcon from '@lucide/svelte/icons/ellipsis';
@@ -57,14 +58,25 @@
 		}
 	}
 
+	function isLockedBadgeVisible(isLocked: boolean, downloadStatus: number[]): boolean {
+		// 已打包完成（所有子任务位均为 7）的章节即使后来被上游重新上锁，本地 CBZ 仍然有效，
+		// 卡片角标应显示「完成」而不是「锁定」。
+		return isLocked && !downloadStatus.every((status) => status === 7);
+	}
+
 	function getOverallStatus(
 		downloadStatus: number[],
 		shouldDownload: boolean,
-		valid: boolean
+		valid: boolean,
+		isLocked = false,
+		taskNames: string[] = []
 	): {
 		text: string;
 		style: string;
 	} {
+		if (isLockedBadgeVisible(isLocked, downloadStatus)) {
+			return { text: '锁定', style: 'bg-amber-100 text-amber-700' };
+		}
 		if (!valid) {
 			// 视频属性表明已失效，或由于各种条件判断（充电视频等）判定为无效的情况
 			return { text: '失效', style: 'bg-gray-100 text-gray-700' };
@@ -73,9 +85,12 @@
 			// 被过滤规则排除，显示为“跳过”
 			return { text: '跳过', style: 'bg-gray-100 text-gray-700' };
 		}
-		const completed = downloadStatus.filter((status) => status === 7).length;
-		const total = downloadStatus.length;
-		const failed = downloadStatus.filter((status) => status !== 7 && status !== 0).length;
+		const activeStatuses = downloadStatus.filter(
+			(_, index) => taskNames.length === 0 || taskNames[index] !== '-'
+		);
+		const completed = activeStatuses.filter((status) => status === 7).length;
+		const total = activeStatuses.length;
+		const failed = activeStatuses.filter((status) => status !== 7 && status !== 0).length;
 
 		if (completed === total) {
 			// 全部完成，显示为“完成”
@@ -97,9 +112,19 @@
 		return defaultTaskNames[index] || `任务${index + 1}`;
 	}
 
-	$: overallStatus = getOverallStatus(video.download_status, video.should_download, video.valid);
-	$: completed = video.download_status.filter((status) => status === 7).length;
-	$: total = video.download_status.length;
+	// 漫画只使用「章节下载」/「页面下载」槽位（其余槽位用 '-' 占位），进度统计与进度条只渲染有效槽位
+	$: activeSlots = video.download_status
+		.map((status, index) => ({ status, index }))
+		.filter(({ index }) => taskNames.length === 0 || taskNames[index] !== '-');
+	$: overallStatus = getOverallStatus(
+		video.download_status,
+		video.should_download,
+		video.valid,
+		video.is_locked === true,
+		taskNames
+	);
+	$: completed = activeSlots.filter(({ status }) => status === 7).length;
+	$: total = activeSlots.length;
 
 	async function handleReset() {
 		resetting = true;
@@ -170,6 +195,8 @@
 						<UserIcon class="h-3.5 w-3.5 shrink-0" />
 					{:else if source.type === 'watch_later'}
 						<ClockIcon class="h-3.5 w-3.5 shrink-0" />
+					{:else if source.type === 'manga'}
+						<BookOpenIcon class="h-3.5 w-3.5 shrink-0" />
 					{/if}
 					<span class="min-w-0 truncate" title={source.name}>
 						{source.name}
@@ -192,7 +219,7 @@
 					</div>
 					<!-- 进度条 -->
 					<div class="flex w-full gap-0.5">
-						{#each video.download_status as status, index (index)}
+						{#each activeSlots as { status, index } (index)}
 							<Tooltip.Root>
 								<Tooltip.Trigger class="flex-1">
 									<div
@@ -247,14 +274,16 @@
 								<BrushCleaningIcon class="mr-2 h-4 w-4" />
 								清空重置
 							</DropdownMenu.Item>
-							<DropdownMenu.Item
-								class="cursor-pointer"
-								onclick={() =>
-									window.open(`https://www.bilibili.com/video/${video.bvid}/`, '_blank')}
-							>
-								<SquareArrowOutUpRightIcon class="mr-2 h-4 w-4" />
-								在 B 站打开
-							</DropdownMenu.Item>
+							{#if video.bvid && video.manga_id == null}
+								<DropdownMenu.Item
+									class="cursor-pointer"
+									onclick={() =>
+										window.open(`https://www.bilibili.com/video/${video.bvid}/`, '_blank')}
+								>
+									<SquareArrowOutUpRightIcon class="mr-2 h-4 w-4" />
+									在 B 站打开
+								</DropdownMenu.Item>
+							{/if}
 						</DropdownMenu.Content>
 					</DropdownMenu.Root>
 				</div>
