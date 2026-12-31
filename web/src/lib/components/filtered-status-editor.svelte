@@ -23,6 +23,7 @@
 		taskNames = defaultVideoTaskNames,
 		pageTaskNames = defaultPageTaskNames,
 		scope = 'video',
+		contextKey = '',
 		onsubmit
 	}: {
 		open?: boolean;
@@ -32,6 +33,7 @@
 		taskNames?: string[];
 		pageTaskNames?: string[];
 		scope?: 'video' | 'manga' | 'mixed';
+		contextKey?: string;
 		onsubmit: (request: UpdateFilteredVideoStatusRequest) => void;
 	} = $props();
 
@@ -108,9 +110,8 @@
 
 		// 非纯漫画筛选下，任务标签按普通视频语义展示；通知后端跳过列表中混入的漫画行，
 		// 避免通用标签（如 index 4 的「分页下载」）被解释成漫画的「章节下载」。
-		if (scope !== 'manga') {
-			request.exclude_manga = true;
-		}
+		// 后端默认 exclude_manga 为 true，因此这里始终显式传递。
+		request.exclude_manga = scope !== 'manga';
 
 		return request;
 	}
@@ -121,12 +122,29 @@
 			return;
 		}
 		const request = buildRequest();
+		if (!request.video_updates?.length && !request.page_updates?.length) {
+			toast.info('请至少选择一个状态进行修改');
+			return;
+		}
 		onsubmit(request);
 	}
 
-	// 当 Sheet 关闭时重置状态
+	// 由基础字段组成稳定 key，避免直接依赖数组身份
+	const resetKey = $derived(
+		[scope, taskNames.join('\u0001'), pageTaskNames.join('\u0001'), contextKey].join('\u0002')
+	);
+	let lastResetKey = '';
+
+	// 当 Sheet 关闭或筛选/scope/任务名变化时重置状态
 	$effect(() => {
+		const key = resetKey;
 		if (!open) {
+			lastResetKey = key;
+			resetAllStatuses();
+			return;
+		}
+		if (lastResetKey !== key) {
+			lastResetKey = key;
 			resetAllStatuses();
 		}
 	});
@@ -184,73 +202,76 @@
 					<div class="bg-card rounded-lg border p-4">
 						<div class="space-y-3">
 							{#each taskNames as taskName, index (index)}
-								{@const statusInfo = getStatusInfo(videoStatuses[index])}
-								{@const isModified = videoStatuses[index] !== null}
-								{@const taskDisabled = loading || taskName === '-'}
-								<div
-									class="bg-background hover:bg-muted/30 flex items-center justify-between rounded-md border p-3 transition-colors {isModified
-										? 'border-blue-200 ring-2 ring-blue-500/20'
-										: ''}"
-								>
-									<div class="flex items-center gap-3">
-										<div>
-											<div class="flex items-center gap-2">
-												<span class="text-sm font-medium">{taskName}</span>
-												{#if isModified}
-													<span class="hidden text-xs font-medium text-blue-600 sm:inline"
-														>已修改</span
-													>
-													<div
-														class="h-2 w-2 rounded-full bg-blue-500 sm:hidden"
-														title="已修改"
-													></div>
-												{/if}
-											</div>
-											<div class="mt-0.5 flex items-center gap-1.5">
-												<div class="h-1.5 w-1.5 rounded-full {statusInfo.dotClass}"></div>
-												<span class="text-xs {statusInfo.class}">{statusInfo.label}</span>
+								{#if taskName !== '-'}
+									{@const statusInfo = getStatusInfo(videoStatuses[index])}
+									{@const isModified = videoStatuses[index] !== null}
+									<div
+										class="bg-background hover:bg-muted/30 flex items-center justify-between rounded-md border p-3 transition-colors {isModified
+											? 'border-blue-200 ring-2 ring-blue-500/20'
+											: ''}"
+									>
+										<div class="flex items-center gap-3">
+											<div>
+												<div class="flex items-center gap-2">
+													<span class="text-sm font-medium">{taskName}</span>
+													{#if isModified}
+														<span class="hidden text-xs font-medium text-blue-600 sm:inline"
+															>已修改</span
+														>
+														<div
+															class="h-2 w-2 rounded-full bg-blue-500 sm:hidden"
+															title="已修改"
+														></div>
+													{/if}
+												</div>
+												<div class="mt-0.5 flex items-center gap-1.5">
+													<div class="h-1.5 w-1.5 rounded-full {statusInfo.dotClass}"></div>
+													<span class="text-xs {statusInfo.class}">{statusInfo.label}</span>
+												</div>
 											</div>
 										</div>
-									</div>
-									<div class="flex gap-1.5">
-										{#if isModified}
+										<div class="flex gap-1.5">
+											{#if isModified}
+												<Button
+													variant="ghost"
+													size="sm"
+													onclick={() => resetVideoStatus(index)}
+													disabled={loading}
+													class="h-7 min-w-[60px] cursor-pointer px-3 text-xs text-gray-600 hover:bg-gray-100"
+													title="恢复到原始状态"
+												>
+													重置
+												</Button>
+											{/if}
 											<Button
-												variant="ghost"
+												variant={videoStatuses[index] === 0 ? 'default' : 'outline'}
 												size="sm"
-												onclick={() => resetVideoStatus(index)}
-												disabled={taskDisabled}
-												class="h-7 min-w-[60px] cursor-pointer px-3 text-xs text-gray-600 hover:bg-gray-100"
-												title="恢复到原始状态"
+												onclick={() => setVideoStatus(index, 0)}
+												disabled={loading}
+												class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {videoStatuses[
+													index
+												] === 0
+													? 'border-yellow-600 bg-yellow-600 font-medium text-white hover:bg-yellow-700'
+													: 'hover:border-yellow-400 hover:bg-yellow-50 hover:text-yellow-700'}"
 											>
-												重置
+												未开始
 											</Button>
-										{/if}
-										<Button
-											variant={videoStatuses[index] === 0 ? 'default' : 'outline'}
-											size="sm"
-											onclick={() => setVideoStatus(index, 0)}
-											disabled={taskDisabled}
-											class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {videoStatuses[index] ===
-											0
-												? 'border-yellow-600 bg-yellow-600 font-medium text-white hover:bg-yellow-700'
-												: 'hover:border-yellow-400 hover:bg-yellow-50 hover:text-yellow-700'}"
-										>
-											未开始
-										</Button>
-										<Button
-											variant={videoStatuses[index] === 7 ? 'default' : 'outline'}
-											size="sm"
-											onclick={() => setVideoStatus(index, 7)}
-											disabled={taskDisabled}
-											class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {videoStatuses[index] ===
-											7
-												? 'border-emerald-600 bg-emerald-600 font-medium text-white hover:bg-emerald-700'
-												: 'hover:border-emerald-400 hover:bg-emerald-50 hover:text-emerald-700'}"
-										>
-											已完成
-										</Button>
+											<Button
+												variant={videoStatuses[index] === 7 ? 'default' : 'outline'}
+												size="sm"
+												onclick={() => setVideoStatus(index, 7)}
+												disabled={loading}
+												class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {videoStatuses[
+													index
+												] === 7
+													? 'border-emerald-600 bg-emerald-600 font-medium text-white hover:bg-emerald-700'
+													: 'hover:border-emerald-400 hover:bg-emerald-50 hover:text-emerald-700'}"
+											>
+												已完成
+											</Button>
+										</div>
 									</div>
-								</div>
+								{/if}
 							{/each}
 						</div>
 					</div>
@@ -264,71 +285,74 @@
 					<div class="bg-card rounded-lg border p-4">
 						<div class="space-y-3">
 							{#each pageTaskNames as taskName, index (index)}
-								{@const statusInfo = getStatusInfo(pageStatuses[index])}
-								{@const isModified = pageStatuses[index] !== null}
-								{@const taskDisabled = loading || taskName === '-'}
-								<div
-									class="bg-background hover:bg-muted/30 flex items-center justify-between rounded-md border p-3 transition-colors {isModified
-										? 'border-blue-200 ring-2 ring-blue-500/20'
-										: ''}"
-								>
-									<div class="flex items-center gap-3">
-										<div>
-											<div class="flex items-center gap-2">
-												<span class="text-sm font-medium">{taskName}</span>
-												{#if isModified}
-													<span class="hidden text-xs font-medium text-blue-600 sm:inline"
-														>已修改</span
-													>
-													<div
-														class="h-2 w-2 rounded-full bg-blue-500 sm:hidden"
-														title="已修改"
-													></div>
-												{/if}
-											</div>
-											<div class="mt-0.5 flex items-center gap-1.5">
-												<div class="h-1.5 w-1.5 rounded-full {statusInfo.dotClass}"></div>
-												<span class="text-xs {statusInfo.class}">{statusInfo.label}</span>
+								{#if taskName !== '-'}
+									{@const statusInfo = getStatusInfo(pageStatuses[index])}
+									{@const isModified = pageStatuses[index] !== null}
+									<div
+										class="bg-background hover:bg-muted/30 flex items-center justify-between rounded-md border p-3 transition-colors {isModified
+											? 'border-blue-200 ring-2 ring-blue-500/20'
+											: ''}"
+									>
+										<div class="flex items-center gap-3">
+											<div>
+												<div class="flex items-center gap-2">
+													<span class="text-sm font-medium">{taskName}</span>
+													{#if isModified}
+														<span class="hidden text-xs font-medium text-blue-600 sm:inline"
+															>已修改</span
+														>
+														<div
+															class="h-2 w-2 rounded-full bg-blue-500 sm:hidden"
+															title="已修改"
+														></div>
+													{/if}
+												</div>
+												<div class="mt-0.5 flex items-center gap-1.5">
+													<div class="h-1.5 w-1.5 rounded-full {statusInfo.dotClass}"></div>
+													<span class="text-xs {statusInfo.class}">{statusInfo.label}</span>
+												</div>
 											</div>
 										</div>
-									</div>
-									<div class="flex gap-1.5">
-										{#if isModified}
+										<div class="flex gap-1.5">
+											{#if isModified}
+												<Button
+													variant="ghost"
+													size="sm"
+													onclick={() => resetPageStatus(index)}
+													disabled={loading}
+													class="h-7 min-w-[60px] cursor-pointer px-3 text-xs text-gray-600 hover:bg-gray-100"
+													title="恢复到原始状态"
+												>
+													重置
+												</Button>
+											{/if}
 											<Button
-												variant="ghost"
+												variant={pageStatuses[index] === 0 ? 'default' : 'outline'}
 												size="sm"
-												onclick={() => resetPageStatus(index)}
-												disabled={taskDisabled}
-												class="h-7 min-w-[60px] cursor-pointer px-3 text-xs text-gray-600 hover:bg-gray-100"
-												title="恢复到原始状态"
+												onclick={() => setPageStatus(index, 0)}
+												disabled={loading}
+												class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {pageStatuses[index] ===
+												0
+													? 'border-yellow-600 bg-yellow-600 font-medium text-white hover:bg-yellow-700'
+													: 'hover:border-yellow-400 hover:bg-yellow-50 hover:text-yellow-700'}"
 											>
-												重置
+												未开始
 											</Button>
-										{/if}
-										<Button
-											variant={pageStatuses[index] === 0 ? 'default' : 'outline'}
-											size="sm"
-											onclick={() => setPageStatus(index, 0)}
-											disabled={taskDisabled}
-											class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {pageStatuses[index] === 0
-												? 'border-yellow-600 bg-yellow-600 font-medium text-white hover:bg-yellow-700'
-												: 'hover:border-yellow-400 hover:bg-yellow-50 hover:text-yellow-700'}"
-										>
-											未开始
-										</Button>
-										<Button
-											variant={pageStatuses[index] === 7 ? 'default' : 'outline'}
-											size="sm"
-											onclick={() => setPageStatus(index, 7)}
-											disabled={taskDisabled}
-											class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {pageStatuses[index] === 7
-												? 'border-emerald-600 bg-emerald-600 font-medium text-white hover:bg-emerald-700'
-												: 'hover:border-emerald-400 hover:bg-emerald-50 hover:text-emerald-700'}"
-										>
-											已完成
-										</Button>
+											<Button
+												variant={pageStatuses[index] === 7 ? 'default' : 'outline'}
+												size="sm"
+												onclick={() => setPageStatus(index, 7)}
+												disabled={loading}
+												class="h-7 min-w-[60px] cursor-pointer px-3 text-xs {pageStatuses[index] ===
+												7
+													? 'border-emerald-600 bg-emerald-600 font-medium text-white hover:bg-emerald-700'
+													: 'hover:border-emerald-400 hover:bg-emerald-50 hover:text-emerald-700'}"
+											>
+												已完成
+											</Button>
+										</div>
 									</div>
-								</div>
+								{/if}
 							{/each}
 						</div>
 					</div>

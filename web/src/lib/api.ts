@@ -275,8 +275,16 @@ class ApiClient {
 		return this.post<FullSyncVideoSourceResponse>(`/video-sources/${type}/${id}/full-sync`, data);
 	}
 
-	async getDefaultPath(type: string, name: string): Promise<ApiResponse<string>> {
-		return this.get<string>(`/video-sources/${type}/default-path`, { name });
+	async getDefaultPath(
+		type: string,
+		name: string,
+		absoluteOnly = false
+	): Promise<ApiResponse<string>> {
+		const params: Record<string, unknown> = { name };
+		if (absoluteOnly) {
+			params.absolute_only = true;
+		}
+		return this.get<string>(`/video-sources/${type}/default-path`, params);
 	}
 
 	async testNotifier(notifier: Notifier): Promise<ApiResponse<boolean>> {
@@ -353,7 +361,8 @@ const api = {
 		apiClient.evaluateVideoSourceRules(type, id),
 	fullSyncVideoSource: (type: string, id: number, data: { delete_local: boolean }) =>
 		apiClient.fullSyncVideoSource(type, id, data),
-	getDefaultPath: (type: string, name: string) => apiClient.getDefaultPath(type, name),
+	getDefaultPath: (type: string, name: string, absoluteOnly = false) =>
+		apiClient.getDefaultPath(type, name, absoluteOnly),
 	testNotifier: (notifier: Notifier) => apiClient.testNotifier(notifier),
 	getConfig: () => apiClient.getConfig(),
 	updateConfig: (config: Config) => apiClient.updateConfig(config),

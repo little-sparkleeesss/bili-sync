@@ -35,6 +35,8 @@
 	export let clearAndResetDialogOpen = false; // 导出清空重置对话框状态
 	export let resetting = false;
 	export let clearAndResetting = false;
+	// 漫画章节是否已打包；显式传入时优先于按当前状态位判断（分页卡片传入的是页状态）
+	export let chapterPackaged: boolean | undefined = undefined;
 
 	let forceReset = false;
 
@@ -58,9 +60,16 @@
 		}
 	}
 
-	function isLockedBadgeVisible(isLocked: boolean, downloadStatus: number[]): boolean {
+	function isLockedBadgeVisible(
+		isLocked: boolean,
+		downloadStatus: number[],
+		chapterPackaged?: boolean
+	): boolean {
 		// 已打包完成（所有子任务位均为 7）的章节即使后来被上游重新上锁，本地 CBZ 仍然有效，
 		// 卡片角标应显示「完成」而不是「锁定」。
+		if (chapterPackaged !== undefined) {
+			return isLocked && !chapterPackaged;
+		}
 		return isLocked && !downloadStatus.every((status) => status === 7);
 	}
 
@@ -69,12 +78,13 @@
 		shouldDownload: boolean,
 		valid: boolean,
 		isLocked = false,
-		taskNames: string[] = []
+		taskNames: string[] = [],
+		chapterPackaged?: boolean
 	): {
 		text: string;
 		style: string;
 	} {
-		if (isLockedBadgeVisible(isLocked, downloadStatus)) {
+		if (isLockedBadgeVisible(isLocked, downloadStatus, chapterPackaged)) {
 			return { text: '锁定', style: 'bg-amber-100 text-amber-700' };
 		}
 		if (!valid) {
@@ -121,7 +131,8 @@
 		video.should_download,
 		video.valid,
 		video.is_locked === true,
-		taskNames
+		taskNames,
+		chapterPackaged
 	);
 	$: completed = activeSlots.filter(({ status }) => status === 7).length;
 	$: total = activeSlots.length;

@@ -11,6 +11,7 @@ use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::SimpleExpr;
 use sea_orm::{ActiveModelTrait, DatabaseConnection};
+use tracing::warn;
 
 use crate::adapter::{_ActiveModel, VideoSource, VideoSourceEnum};
 use crate::bilibili::manga::{
@@ -121,17 +122,27 @@ pub(crate) async fn refresh_manga_metadata(
         let Some(model) = by_bvid.get(&episode.ep_id) else {
             continue;
         };
-        let cbz_on_disk = <[u32; 5]>::from(VideoStatus::from(model.download_status))[CHAPTER_SUBTASK_OFFSET]
-            == STATUS_OK
-            && !model.path.is_empty();
+        let packed_ok = <[u32; 5]>::from(VideoStatus::from(model.download_status))[CHAPTER_SUBTASK_OFFSET] == STATUS_OK;
+        let cbz_on_disk =
+            packed_ok && !model.path.is_empty() && tokio::fs::try_exists(&model.path).await.unwrap_or(false);
+        if packed_ok && !cbz_on_disk {
+            // DB 记录为已打包但 CBZ 实际缺失(或 path 为空): 回退到未打包分支同步元数据.
+            // 不重置 download_status / single_page, 避免挂载瞬时不可用导致全库重下.
+            warn!(
+                "漫画章节 {} 的 CBZ 文件缺失或路径为空, 按未打包章节同步元数据: {}",
+                model.bvid, model.path
+            );
+        }
         let (name, episode_number) = episode_share_copy(&comic.title, episode);
 
         if cbz_on_disk {
-            // 已落盘 CBZ 的章节只同步名称与锁定状态, 不改 episode_number / should_download / path / download_status
-            if model.name != name || model.is_locked != episode.is_locked {
+            // 已落盘 CBZ 的章节保持 path / download_status / should_download 不变,
+            // 但 name 与 episode_number 需成对同步, 避免上游重编号后二者不一致
+            if model.name != name || model.episode_number != episode_number || model.is_locked != episode.is_locked {
                 video::ActiveModel {
                     id: Unchanged(model.id),
                     name: Set(name),
+                    episode_number: Set(episode_number),
                     is_locked: Set(episode.is_locked),
                     ..Default::default()
                 }
@@ -212,7 +223,8 @@ pub(crate) async fn manga_first_scan_and_latest(
     }
 }
 
-/// 计算本轮增量收录的 ep_id 集合: 首次扫描为全部章节, 非首次只取 pubtime > latest_row_at_utc 的章节.
+/// 计算本轮增量收录的 ep_id 集合: 首次扫描为全部章节, 非首次取 pubtime > latest_row_at_utc 的章节;
+/// 未知 pubtime(解析失败回退 UNIX_EPOCH 或非正时间)的章节始终放行, 避免增量漏收.
 pub(crate) fn manga_incremental_ep_ids(
     comic: &MangaComic,
     is_first_scan: bool,
@@ -224,7 +236,7 @@ pub(crate) fn manga_incremental_ep_ids(
     comic
         .episodes
         .iter()
-        .filter(|episode| episode.pubtime > latest_row_at_utc)
+        .filter(|episode| episode.pubtime > latest_row_at_utc || episode.pubtime.timestamp() <= 0)
         .map(|episode| episode.ep_id.clone())
         .collect()
 }
@@ -344,6 +356,7 @@ mod tests {
         let (dir, db) = setup_temp_db("incremental").await;
         let t0 = Utc.with_ymd_and_hms(2026, 1, 10, 0, 0, 0).unwrap();
         let epoch = chrono::DateTime::<Utc>::from_timestamp(0, 0).unwrap();
+        let negative = chrono::DateTime::<Utc>::from_timestamp(-1, 0).unwrap();
         let c = comic(
             "测试漫画",
             vec![
@@ -352,6 +365,7 @@ mod tests {
                 episode("1003", 3.0, t0 + chrono::Duration::days(2), false),
                 episode("1004", 4.0, t0 + chrono::Duration::days(2), true),
                 episode("1005", 5.0, epoch, true),
+                episode("1006", 6.0, negative, true),
             ],
         );
 
@@ -359,7 +373,17 @@ mod tests {
         assert_eq!(first, c.all_episode_ids());
 
         let inc = manga_incremental_ep_ids(&c, false, t0);
-        assert_eq!(inc, HashSet::from(["1003".to_string(), "1004".to_string()]));
+        // 1001 早于水位、1002 与水位同秒: 已知 pubtime 仍按严格 > 排除;
+        // 1005(epoch)/1006(负时间) 视为未知 pubtime 放行, 避免增量漏收
+        assert_eq!(
+            inc,
+            HashSet::from([
+                "1003".to_string(),
+                "1004".to_string(),
+                "1005".to_string(),
+                "1006".to_string(),
+            ])
+        );
 
         let source = insert_manga_source(&db, "测试漫画", t0.naive_utc()).await;
         assert!(manga_first_scan_and_latest(&source, &db).await.unwrap().0);
@@ -389,6 +413,7 @@ mod tests {
         insert_chapter(&db, source.id, "3", true, t_old).await;
         let packaged = insert_chapter(&db, source.id, "4", true, t_old).await;
         let cbz_path = dir.join("old.cbz").to_string_lossy().into_owned();
+        tokio::fs::write(&cbz_path, b"cbz").await.unwrap();
         video::ActiveModel {
             id: Unchanged(packaged.id),
             name: Set("旧作品名 0003 旧名".to_string()),
@@ -401,7 +426,7 @@ mod tests {
         .await
         .unwrap();
 
-        let mut c = comic(
+        let c = comic(
             "新作品名",
             vec![
                 episode("1", 1.0, t_old, false),
@@ -432,15 +457,71 @@ mod tests {
         assert_eq!(unlocked.path, "");
 
         let packaged_after = video::Entity::find_by_id(packaged.id).one(&db).await.unwrap().unwrap();
+        let (expected_name, expected_episode_number) = episode_share_copy("新作品名", &c.episodes[3]);
+        assert_eq!(expected_episode_number, Some(99));
         assert!(packaged_after.is_locked);
         assert!(packaged_after.should_download);
-        assert_eq!(packaged_after.episode_number, Some(1));
+        assert_eq!(packaged_after.episode_number, expected_episode_number);
         assert_eq!(packaged_after.path, cbz_path);
         assert_eq!(
             packaged_after.download_status,
             i64::from(VideoStatus::from([STATUS_OK; 5]))
         );
-        assert_eq!(packaged_after.name, episode_share_copy("新作品名", &c.episodes[3]).0);
+        assert_eq!(packaged_after.name, expected_name);
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn refresh_manga_metadata_missing_cbz_falls_back_to_unpackaged_sync() {
+        let (dir, db) = setup_temp_db("metadata-missing-cbz").await;
+        let t_old = Utc.with_ymd_and_hms(2025, 5, 1, 12, 0, 0).unwrap();
+        let t_new = Utc.with_ymd_and_hms(2025, 6, 1, 12, 0, 0).unwrap();
+        let t_latest = Utc.with_ymd_and_hms(2026, 1, 10, 0, 0, 0).unwrap();
+        let mut source = insert_manga_source(&db, "旧作品名", t_latest.naive_utc()).await;
+
+        let missing = insert_chapter(&db, source.id, "5", true, t_old).await;
+        let cbz_path = dir.join("deleted.cbz");
+        tokio::fs::write(&cbz_path, b"cbz").await.unwrap();
+        video::ActiveModel {
+            id: Unchanged(missing.id),
+            name: Set("旧作品名 0001 旧名 5".to_string()),
+            path: Set(cbz_path.to_string_lossy().into_owned()),
+            download_status: Set(i64::from(VideoStatus::from([STATUS_OK; 5]))),
+            should_download: Set(false),
+            intro: Set("旧简介".to_string()),
+            cover: Set("https://example.com/old.jpg".to_string()),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
+        // 模拟外部删除已落盘 CBZ
+        tokio::fs::remove_file(&cbz_path).await.unwrap();
+
+        let mut c = comic("新作品名", vec![episode("5", 7.0, t_new, false)]);
+        c.intro = "新作品简介".to_string();
+        c.cover = "https://example.com/new-comic.jpg".to_string();
+        c.author = "作者B".to_string();
+        c.episodes[0].cover.clear();
+        refresh_manga_metadata(&mut source, &c, &db).await.unwrap();
+
+        let after = video::Entity::find_by_id(missing.id).one(&db).await.unwrap().unwrap();
+        let (expected_name, expected_episode_number) = episode_share_copy("新作品名", &c.episodes[0]);
+        assert_eq!(expected_episode_number, Some(7));
+        assert_eq!(after.name, expected_name);
+        assert_eq!(after.episode_number, Some(7));
+        assert!(!after.is_locked);
+        assert!(after.should_download);
+        assert_eq!(after.intro, "新作品简介");
+        assert_eq!(after.cover, "https://example.com/new-comic.jpg");
+        assert_eq!(after.upper_name, "作者B");
+        assert_eq!(after.pubtime, t_new.naive_utc());
+        // 缺失 CBZ 不重置下载状态与路径, 避免瞬时挂载失败导致全库重下
+        assert_eq!(after.path, cbz_path.to_string_lossy());
+        assert_eq!(after.download_status, i64::from(VideoStatus::from([STATUS_OK; 5])));
+        assert!(after.single_page.is_none());
 
         drop(db);
         let _ = tokio::fs::remove_dir_all(&dir).await;

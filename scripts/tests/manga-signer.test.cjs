@@ -13,7 +13,10 @@ const crypto = require("crypto");
 const vm = require("vm");
 const net = require("net");
 const dns = require("dns");
+const http = require("http");
 const https = require("https");
+const tls = require("tls");
+const { EventEmitter } = require("events");
 const { spawn, spawnSync } = require("child_process");
 
 // Hard network guard: tests may only talk to loopback. Installed before requiring the signer.
@@ -137,7 +140,38 @@ fs.writeFileSync(certPath, TEST_TLS_CERT);
 process.env.MANGA_CACHE = mainCacheDir;
 process.env.MANGA_QUIET = "1";
 
+// Save and clear host proxy/cookie/session env before loading the signer so its
+// module-level SESSION and proxy defaults cannot leak from a developer/CI host.
+const SAVED_HOST_ENV = {};
+const HOST_ENV_TO_CLEAR = [
+  "MANGA_PROXY",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "HTTP_PROXY",
+  "http_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+  "MANGA_NO_PROXY",
+  "NO_PROXY",
+  "no_proxy",
+  "MANGA_COOKIE",
+  "MANGA_BUVID3",
+  "MANGA_SN",
+  "MANGA_ORIGIN",
+  "MANGA_REQUEST_TOTAL_TIMEOUT_MS",
+  "MANGA_CLEAR_KEYS_TIMEOUT_MS",
+  "MANGA_CLEAR_IMAGE_KEYS_TIMEOUT_MS",
+];
+for (const name of HOST_ENV_TO_CLEAR) {
+  if (Object.prototype.hasOwnProperty.call(process.env, name)) {
+    SAVED_HOST_ENV[name] = process.env[name];
+    delete process.env[name];
+  }
+}
+
 const signer = require(signerPath);
+signer.applySessionArgs({ cookie: "", buvid3: "", proxy: "", no_proxy: "" });
+signer.resetProxyStateForTest();
 
 function cleanEnv(extra) {
   const env = {
@@ -254,6 +288,75 @@ function createConnectProxy() {
     server,
     async start() {
       return listen(server);
+    },
+    async stop() {
+      for (const socket of sockets) {
+        try {
+          socket.destroy();
+        } catch (_) {
+          /* ignore */
+        }
+      }
+      await closeServer(server);
+    },
+  };
+}
+
+function createTunnelingProxy(bindHost) {
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    let buf = "";
+    let connected = false;
+    const onData = (chunk) => {
+      if (connected) return;
+      buf += chunk.toString("latin1");
+      const headerEnd = buf.indexOf("\r\n\r\n");
+      if (headerEnd < 0) return;
+      const firstLine = buf.slice(0, buf.indexOf("\r\n"));
+      const match = /^CONNECT (.+) HTTP\/1\.[01]$/.exec(firstLine);
+      if (!match) {
+        socket.destroy();
+        return;
+      }
+      connected = true;
+      socket.removeListener("data", onData);
+      const authority = match[1];
+      let host = "";
+      let upstreamPort = 0;
+      const v6 = /^\[([^\]]+)\]:(\d+)$/.exec(authority);
+      if (v6) {
+        host = v6[1];
+        upstreamPort = Number(v6[2]);
+      } else {
+        const idx = authority.lastIndexOf(":");
+        host = authority.slice(0, idx);
+        upstreamPort = Number(authority.slice(idx + 1));
+      }
+      const upstream = net.connect(upstreamPort, host, () => {
+        socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
+        const rest = buf.slice(headerEnd + 4);
+        if (rest) upstream.write(Buffer.from(rest, "latin1"));
+        socket.pipe(upstream);
+        upstream.pipe(socket);
+      });
+      upstream.on("error", () => socket.destroy());
+      socket.on("close", () => upstream.destroy());
+    };
+    socket.on("data", onData);
+  });
+  return {
+    server,
+    start() {
+      return new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, bindHost || "127.0.0.2", () => {
+          server.removeListener("error", reject);
+          resolve(server.address().port);
+        });
+      });
     },
     async stop() {
       for (const socket of sockets) {
@@ -1341,7 +1444,988 @@ test("fetchImages decrypts via stub runtime, releases tracked promises and clear
   }
 });
 
+
+// ---------------------------------------------------------------- Additional regression tests
+
+test("WebCrypto bridge never passes host promises/objects when Promise.resolve is overridden", async () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  const resultPromise = vm.runInContext(
+    `(function() {
+      const RealPromise = Promise;
+      const captured = [];
+      function describe(v) {
+        if (!v || (typeof v !== 'object' && typeof v !== 'function')) return typeof v;
+        try {
+          return 'escape:' + v.constructor.constructor('return typeof process')();
+        } catch (e) {
+          return 'escape-error';
+        }
+      }
+      Promise.resolve = function(value) {
+        captured.push(value);
+        globalThis.__capturedProbe = captured.map(describe);
+        return new RealPromise(function(resolve) { resolve(value); });
+      };
+      const p = crypto.subtle.digest('SHA-256', new Uint8Array([1, 2, 3]));
+      const capturedAfterDigest = captured.map(describe);
+      globalThis.__capturedAfterDigest = capturedAfterDigest;
+      globalThis.__isSandboxPromise = p instanceof RealPromise;
+      return p.then(function(buf) {
+        return Array.from(new Uint8Array(buf)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');
+      }).then(function(hex) {
+        return { hex: hex, capturedAfterDigest: capturedAfterDigest, isSandboxPromise: p instanceof RealPromise };
+      });
+    })()`,
+    ctx
+  );
+  const out = await signer.awaitContext(bridge, resultPromise, 10000);
+  const expected = crypto.createHash("sha256").update(Buffer.from([1, 2, 3])).digest("hex");
+  assert.equal(out.hex, expected);
+  assert.equal(out.isSandboxPromise, true);
+  assert.deepEqual(Array.from(out.capturedAfterDigest), []);
+  // After awaitContext, trackPromise may call the overridden Promise.resolve with the sandbox promise;
+  // that value must still be sandbox-realm only (never a host object/function).
+  const capturedProbe = vm.runInContext("globalThis.__capturedProbe || []", ctx);
+  for (const item of Array.from(capturedProbe)) {
+    assert.notEqual(item, "escape:object");
+    assert.notEqual(item, "escape:function");
+  }
+});
+
+test("WebCrypto bridge rejects with captured sandbox Error when global Error is overridden", async () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  const resultPromise = vm.runInContext(
+    `(function() {
+      const RealError = Error;
+      globalThis.Error = function FakeError() { return { fake: true }; };
+      return crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['decrypt'])
+        .then(function(key) {
+          return crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, new Uint8Array(4));
+        })
+        .then(function() { return { rejected: false }; }, function(err) {
+          return {
+            rejected: true,
+            isRealError: err instanceof RealError,
+            isFakeError: err instanceof globalThis.Error,
+            message: String(err && err.message)
+          };
+        });
+    })()`,
+    ctx
+  );
+  const out = await signer.awaitContext(bridge, resultPromise, 10000);
+  assert.equal(out.rejected, true);
+  assert.equal(out.isRealError, true);
+  assert.equal(out.isFakeError, false);
+});
+
+test("proxyAgent strips IPv6 proxy brackets and propagates TLS options with target identity", async () => {
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  const origHttpRequest = http.request;
+  const origTlsConnect = tls.connect;
+  const requests = [];
+  const tlsSockets = [];
+  let lastConnectOptions = null;
+  let lastTlsOptions = null;
+  try {
+    http.request = function (options) {
+      lastConnectOptions = options;
+      const req = new EventEmitter();
+      req.end = function () {};
+      req.destroy = function () {};
+      requests.push(req);
+      return req;
+    };
+    tls.connect = function (options) {
+      lastTlsOptions = options;
+      const sock = new EventEmitter();
+      sock.destroy = function () {};
+      tlsSockets.push(sock);
+      return sock;
+    };
+    signer.SESSION.proxy = "http://[::1]:7890";
+    signer.SESSION.noProxy = "";
+    signer.resetProxyStateForTest();
+    const agent = signer.proxyAgentForTest();
+    assert.ok(agent);
+    const checkServerIdentity = function () {};
+    const input = {
+      host: "example.com",
+      port: 443,
+      ca: "CA-CUSTOM",
+      cert: "CERT-CUSTOM",
+      key: "KEY-CUSTOM",
+      pfx: "PFX-CUSTOM",
+      passphrase: "PASS-CUSTOM",
+      rejectUnauthorized: false,
+      checkServerIdentity: checkServerIdentity,
+      minVersion: "TLSv1.2",
+      maxVersion: "TLSv1.3",
+      ciphers: "CIPHERS-CUSTOM",
+      sigalgs: "SIGALGS-CUSTOM",
+      secureProtocol: "TLS_method",
+      secureOptions: 1234,
+      ecdhCurve: "prime256v1",
+      ALPNProtocols: ["http/1.1"],
+      secureContext: { fake: true },
+      dhparam: "DH-CUSTOM",
+      servername: "sni.example.com",
+    };
+    let cbResult = null;
+    agent.createConnection(input, (err, socket) => {
+      cbResult = { err: err, socket: socket };
+    });
+    const connectOpts = lastConnectOptions;
+    const fakeTunnelSocket = { fakeTunnel: true };
+    requests[requests.length - 1].emit("connect", { statusCode: 200 }, fakeTunnelSocket);
+    const tlsOpts = lastTlsOptions;
+    tlsSockets[tlsSockets.length - 1].emit("secureConnect");
+    assert.equal(connectOpts.host, "::1");
+    assert.equal(connectOpts.port, 7890);
+    assert.equal(connectOpts.method, "CONNECT");
+    assert.equal(connectOpts.path, "example.com:443");
+    assert.equal(connectOpts.servername, undefined);
+    assert.equal(tlsOpts.socket, fakeTunnelSocket);
+    assert.equal(tlsOpts.host, "example.com");
+    assert.equal(tlsOpts.servername, "sni.example.com");
+    for (const key of [
+      "ca",
+      "cert",
+      "key",
+      "pfx",
+      "passphrase",
+      "rejectUnauthorized",
+      "checkServerIdentity",
+      "minVersion",
+      "maxVersion",
+      "ciphers",
+      "sigalgs",
+      "secureProtocol",
+      "secureOptions",
+      "ecdhCurve",
+      "ALPNProtocols",
+      "secureContext",
+      "dhparam",
+    ]) {
+      assert.equal(tlsOpts[key], input[key], "TLS option not propagated: " + key);
+    }
+    assert.equal(cbResult && cbResult.err, null);
+    assert.equal(cbResult && cbResult.socket, tlsSockets[tlsSockets.length - 1]);
+
+    agent.createConnection({ host: "::1", port: 8443, ca: "CA2" }, () => {});
+    const connectOpts2 = lastConnectOptions;
+    requests[requests.length - 1].emit("connect", { statusCode: 200 }, { fakeTunnel: 2 });
+    const tlsOpts2 = lastTlsOptions;
+    tlsSockets[tlsSockets.length - 1].emit("secureConnect");
+    assert.equal(connectOpts2.path, "[::1]:8443");
+    assert.equal(tlsOpts2.host, "::1");
+    assert.equal(tlsOpts2.ca, "CA2");
+    assert.equal("servername" in tlsOpts2, false);
+
+    agent.createConnection({ host: "example.org", port: 443 }, () => {});
+    requests[requests.length - 1].emit("connect", { statusCode: 200 }, { fakeTunnel: 3 });
+    const tlsOpts3 = lastTlsOptions;
+    tlsSockets[tlsSockets.length - 1].emit("secureConnect");
+    assert.equal(tlsOpts3.host, "example.org");
+    assert.equal(tlsOpts3.servername, "example.org");
+  } finally {
+    http.request = origHttpRequest;
+    tls.connect = origTlsConnect;
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+  }
+});
+
+test("proxy tunnel validates IP target against target host and propagates caller CA", async (t) => {
+  const targetServer = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("tunnel-ok");
+  });
+  const targetPort = await listen(targetServer);
+  const proxy = createTunnelingProxy("127.0.0.2");
+  let proxyPort = 0;
+  try {
+    proxyPort = await proxy.start();
+  } catch (e) {
+    await closeServer(targetServer);
+    if (e && e.code === "EADDRNOTAVAIL") {
+      t.skip("127.0.0.2 is not available in this environment");
+      return;
+    }
+    throw e;
+  }
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  try {
+    signer.SESSION.proxy = "http://127.0.0.2:" + proxyPort;
+    signer.SESSION.noProxy = "";
+    signer.resetProxyStateForTest();
+    const res = await signer.requestOnce("https://127.0.0.1:" + targetPort + "/tunnel", {
+      ca: TEST_TLS_CERT,
+      totalTimeoutMs: 8000,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.buf.toString("utf8"), "tunnel-ok");
+  } finally {
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    await proxy.stop();
+    await closeServer(targetServer);
+  }
+});
+
+test("requestOnce rejects responses larger than maxBytes", async () => {
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    res.writeHead(200, { "Content-Type": "application/octet-stream" });
+    res.write(Buffer.alloc(64, 0x41));
+    res.end(Buffer.alloc(64, 0x42));
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  try {
+    await assert.rejects(
+      () => signer.requestOnce("https://127.0.0.1:" + port + "/big", { maxBytes: 100 }),
+      /size limit|too large|exceed/i
+    );
+    const ok = await signer.requestOnce("https://127.0.0.1:" + port + "/big", { maxBytes: 1024 });
+    assert.equal(ok.buf.length, 128);
+  } finally {
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    await closeServer(server);
+  }
+});
+
+test("clearSandboxCryptoKeys pumps sandbox timers and clears keys on success", async () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  try {
+    await signer.awaitContext(
+      bridge,
+      vm.runInContext(
+        "crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['encrypt']).then(function(k){ return k.__k; })",
+        ctx
+      ),
+      5000
+    );
+    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
+    vm.runInContext(
+      "globalThis.__spNK = { clearImageKeys: function() { return new Promise(function(resolve) { setTimeout(function() { globalThis.__sandboxTimerCleared = true; resolve('ok'); }, 10); }); } };",
+      ctx
+    );
+    const rt = { bridge, ctx, spNK: vm.runInContext("globalThis.__spNK", ctx) };
+    await signer.clearSandboxCryptoKeys(rt, { timeoutMs: 1000 });
+    assert.equal(vm.runInContext("globalThis.__sandboxTimerCleared", ctx), true);
+    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
+  } finally {
+    await signer.clearSandboxCryptoKeys({ spNK: {} });
+  }
+});
+
+test("clearSandboxCryptoKeys times out on hanging sandbox promise and still clears host keys", async () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  try {
+    await signer.awaitContext(
+      bridge,
+      vm.runInContext(
+        "crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['encrypt']).then(function(k){ return k.__k; })",
+        ctx
+      ),
+      5000
+    );
+    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
+    vm.runInContext(
+      "globalThis.__spNK = { clearImageKeys: function() { return new Promise(function() { setTimeout(function() {}, 60000); }); } };",
+      ctx
+    );
+    const rt = { bridge, ctx, spNK: vm.runInContext("globalThis.__spNK", ctx) };
+    const started = Date.now();
+    await assert.rejects(
+      () => signer.clearSandboxCryptoKeys(rt, { timeoutMs: 120 }),
+      /超时|timeout/i
+    );
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 80, "timeout fired too early: " + elapsed + "ms");
+    assert.ok(elapsed < 3000, "timeout fired too late: " + elapsed + "ms");
+    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
+  } finally {
+    await signer.clearSandboxCryptoKeys({ spNK: {} });
+  }
+});
+
+test("clearSandboxCryptoKeys clears host keys when clearImageKeys rejects or host fallback hangs", async () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  const importKey = () =>
+    signer.awaitContext(
+      bridge,
+      vm.runInContext(
+        "crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['encrypt']).then(function(k){ return k.__k; })",
+        ctx
+      ),
+      5000
+    );
+  try {
+    await importKey();
+    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
+    vm.runInContext(
+      "globalThis.__spNK = { clearImageKeys: function() { return Promise.reject(new Error('clear-boom')); } };",
+      ctx
+    );
+    await assert.rejects(
+      () =>
+        signer.clearSandboxCryptoKeys({
+          bridge,
+          ctx,
+          spNK: vm.runInContext("globalThis.__spNK", ctx),
+        }),
+      /clear-boom/
+    );
+    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
+    await importKey();
+    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
+    const started = Date.now();
+    await assert.rejects(
+      () =>
+        signer.clearSandboxCryptoKeys(
+          { spNK: { clearImageKeys: function () { return new Promise(function () {}); } } },
+          { timeoutMs: 60 }
+        ),
+      /超时|timeout/i
+    );
+    assert.ok(Date.now() - started < 2000);
+    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
+  } finally {
+    await signer.clearSandboxCryptoKeys({ spNK: {} });
+  }
+});
+
+
+test("sendTwirp wraps makeM2 and signing failures as sanitized rejected errors", async () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  signer.resetApiCalls();
+  vm.runInContext(
+    "globalThis.__spNK = { I: function(){ return Promise.resolve('sig'); }, D: function(){ return Promise.resolve(''); } };",
+    ctx
+  );
+  vm.runInContext(
+    "globalThis.__client = { m2: function(){ return Promise.reject(new Error('m2 failed at https://user:pass@example.com/x?token=SECRET_M2')); } };",
+    ctx
+  );
+  const rt = { bridge, ctx, spNK: ctx.__spNK, client: ctx.__client };
+  const m2Res = await signer.sendTwirp("ComicDetail", {}, 123, "SN", rt, {});
+  assert.equal(m2Res.rejected, true);
+  assert.match(m2Res.error, /Failed to generate m2/);
+  assert.equal(m2Res.error.includes("SECRET_M2"), false);
+  assert.equal(m2Res.error.includes("user:pass"), false);
+  assert.equal(signer.getApiCalls(), 0);
+
+  vm.runInContext(
+    "globalThis.__spNK = { I: function(){ throw new Error('sign sync at https://u:p@example.com/s?token=SECRET_SIGN'); }, D: function(){ return Promise.resolve(''); } };",
+    ctx
+  );
+  const signSyncRes = await signer.sendTwirp(
+    "ComicDetail",
+    {},
+    undefined,
+    "SN",
+    { bridge, ctx, spNK: ctx.__spNK },
+    {}
+  );
+  assert.equal(signSyncRes.rejected, true);
+  assert.match(signSyncRes.error, /signing failed/i);
+  assert.equal(signSyncRes.error.includes("SECRET_SIGN"), false);
+  assert.equal(signSyncRes.error.includes("u:p"), false);
+
+  vm.runInContext(
+    "globalThis.__spNK = { I: function(){ return Promise.reject(new Error('sign async rejection at https://u:p@example.com/s?token=SECRET_ASYNC')); }, D: function(){ return Promise.resolve(''); } };",
+    ctx
+  );
+  const signAsyncRes = await signer.sendTwirp(
+    "ComicDetail",
+    {},
+    undefined,
+    "SN",
+    { bridge, ctx, spNK: ctx.__spNK },
+    {}
+  );
+  assert.equal(signAsyncRes.rejected, true);
+  assert.match(signAsyncRes.error, /signing failed/i);
+  assert.equal(signAsyncRes.error.includes("SECRET_ASYNC"), false);
+  assert.equal(signer.getApiCalls(), 0);
+});
+
+test("sendTwirp forwards totalTimeoutMs to requestOnce", async () => {
+  const timers = new Set();
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    req.resume();
+    req.on("end", () => {
+      const timer = setTimeout(() => {
+        try {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ code: 0, data: { ok: true } }));
+        } catch (_) {
+          /* ignore */
+        }
+      }, 600);
+      timers.add(timer);
+      const clear = () => {
+        clearTimeout(timer);
+        timers.delete(timer);
+      };
+      res.on("close", clear);
+      res.on("error", clear);
+    });
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  const origOrigin = process.env.MANGA_ORIGIN;
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  process.env.MANGA_ORIGIN = "https://127.0.0.1:" + port;
+  signer.SESSION.proxy = "";
+  signer.SESSION.noProxy = "";
+  signer.resetProxyStateForTest();
+  try {
+    const bridge = signer.createContext();
+    const ctx = bridge.ctx;
+    vm.runInContext(
+      "globalThis.__spNK = { I: function(){ return Promise.resolve('sig'); }, D: function(){ return Promise.resolve({}); } };",
+      ctx
+    );
+    const rt = { bridge, ctx, spNK: ctx.__spNK };
+    signer.resetApiCalls();
+    const started = Date.now();
+    const res = await signer.sendTwirp("ComicDetail", { comic_id: 1 }, undefined, "SN", rt, {
+      m2: false,
+      totalTimeoutMs: 120,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(typeof res.error, "string");
+    assert.match(res.error, /timed out/i);
+    assert.equal(res.rejected, false);
+    assert.ok(elapsed >= 60, "timeout fired too early: " + elapsed + "ms");
+    assert.ok(elapsed < 450, "totalTimeoutMs was not forwarded: " + elapsed + "ms");
+    assert.equal(signer.getApiCalls(), 1);
+  } finally {
+    for (const timer of timers) clearTimeout(timer);
+    if (origOrigin === undefined) delete process.env.MANGA_ORIGIN;
+    else process.env.MANGA_ORIGIN = origOrigin;
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    await closeServer(server);
+  }
+});
+
+test("runtime validates spNK I/D exports and rejects non-function a0", async () => {
+  const dir = fs.mkdtempSync(path.join(baseTmpDir, "runtime-validate-"));
+  const files = {
+    wasmFile: path.join(dir, "v.wasm"),
+    spNKFile: path.join(dir, "v.spNK.js"),
+    cryptoFile: path.join(dir, "v.crypto.js"),
+    fingerprintFile: path.join(dir, "v.fp.js"),
+    clientFile: path.join(dir, "v.client.js"),
+  };
+  fs.writeFileSync(files.wasmFile, "validate-wasm");
+  fs.writeFileSync(
+    files.cryptoFile,
+    "globalThis.CdnCryptoSDK = { installSDK: function() { return { m2: function() { return Promise.resolve('m2'); } }; } };\n"
+  );
+  fs.writeFileSync(files.fingerprintFile, "/* validate fp */\n");
+  fs.writeFileSync(files.clientFile, "/* validate client */\n");
+  const baseMeta = Object.assign({ version: signer.META_VERSION, ready: true, sn: "VALSN" }, files);
+  fs.writeFileSync(files.spNKFile, "t.I = function() { return Promise.resolve('sig'); };\n");
+  await assert.rejects(
+    () => signer.runtime(Object.assign({}, baseMeta, { updatedAt: "val-missing-D" })),
+    /spNK.*I\/D|required I\/D/
+  );
+  fs.writeFileSync(
+    files.spNKFile,
+    "t.I = function() { return Promise.resolve('sig'); };\n" +
+      "t.D = function() { return Promise.resolve({}); };\n" +
+      "t.a0 = 'not-a-function';\n"
+  );
+  await assert.rejects(
+    () => signer.runtime(Object.assign({}, baseMeta, { updatedAt: "val-bad-a0" })),
+    /a0/
+  );
+  fs.writeFileSync(
+    files.spNKFile,
+    "t.I = function() { return Promise.resolve('sig'); };\n" +
+      "t.D = function() { return Promise.resolve({}); };\n"
+  );
+  const rt = await signer.runtime(Object.assign({}, baseMeta, { updatedAt: "val-ok" }));
+  assert.equal(typeof rt.spNK.I, "function");
+  assert.equal(typeof rt.spNK.D, "function");
+  assert.equal(typeof rt.client.m2, "function");
+});
+
+test("ensureRuntime marks initial bootstrap failure once and respects cooldown without extending it", async () => {
+  const metaFile = path.join(mainCacheDir, "meta.json");
+  const refreshFile = path.join(mainCacheDir, ".refresh-failed");
+  for (const file of [metaFile, refreshFile]) {
+    try {
+      fs.unlinkSync(file);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  let requestCount = 0;
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    requestCount++;
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("nope");
+    });
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  const origOrigin = process.env.MANGA_ORIGIN;
+  const origCookie = signer.SESSION.cookie;
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  process.env.MANGA_ORIGIN = "https://127.0.0.1:" + port;
+  signer.SESSION.cookie = "";
+  signer.SESSION.proxy = "";
+  signer.SESSION.noProxy = "";
+  signer.resetProxyStateForTest();
+  try {
+    await assert.rejects(() => signer.ensureRuntime(), /Fetch failed HTTP 404/);
+    assert.equal(requestCount, 1);
+    assert.equal(fs.existsSync(refreshFile), true, "initial bootstrap failure must write refresh-failed");
+    const firstContent = fs.readFileSync(refreshFile, "utf8");
+    await assert.rejects(() => signer.ensureRuntime(), /cooldown/i);
+    assert.equal(requestCount, 1, "cooldown must not issue network requests");
+    assert.equal(
+      fs.readFileSync(refreshFile, "utf8"),
+      firstContent,
+      "cooldown hit must not refresh the refresh-failed timestamp"
+    );
+  } finally {
+    signer.SESSION.cookie = origCookie;
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    if (origOrigin === undefined) delete process.env.MANGA_ORIGIN;
+    else process.env.MANGA_ORIGIN = origOrigin;
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    try {
+      fs.unlinkSync(refreshFile);
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      fs.unlinkSync(metaFile);
+    } catch (_) {
+      /* ignore */
+    }
+    await closeServer(server);
+  }
+});
+
+test("ensureRuntime rethrows original runtime error during cooldown and marks failed forced refresh", async () => {
+  const metaFile = path.join(mainCacheDir, "meta.json");
+  const refreshFile = path.join(mainCacheDir, ".refresh-failed");
+  const names = {
+    wasmFile: "cov-stub.wasm",
+    spNKFile: "cov-stub.spNK.js",
+    cryptoFile: "cov-stub.crypto.js",
+    fingerprintFile: "cov-stub.fp.js",
+    clientFile: "cov-stub.client.js",
+  };
+  for (const [key, name] of Object.entries(names)) {
+    let content = "/* stub */\n";
+    if (key === "wasmFile") content = "cov-wasm";
+    else if (key === "spNKFile") content = "t.I = function(){ return Promise.resolve('sig'); };\n";
+    else if (key === "cryptoFile") {
+      content =
+        "globalThis.CdnCryptoSDK = { installSDK: function(){ return { m2: function(){ return Promise.resolve('m2'); } }; } };\n";
+    }
+    fs.writeFileSync(path.join(mainCacheDir, name), content);
+  }
+  const meta = Object.assign(
+    { version: signer.META_VERSION, ready: true, sn: "COVSN", updatedAt: "cov-" + Date.now() },
+    names
+  );
+  fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2));
+  const fixedRefresh = JSON.stringify({ ts: Date.now() - 1000, failedAt: new Date().toISOString() });
+  fs.writeFileSync(refreshFile, fixedRefresh);
+  let requestCount = 0;
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    requestCount++;
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("nope");
+    });
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  const origOrigin = process.env.MANGA_ORIGIN;
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  process.env.MANGA_ORIGIN = "https://127.0.0.1:" + port;
+  signer.SESSION.proxy = "";
+  signer.SESSION.noProxy = "";
+  signer.resetProxyStateForTest();
+  try {
+    await assert.rejects(
+      () => signer.ensureRuntime(),
+      /spNK module is missing required I\/D exports/
+    );
+    assert.equal(requestCount, 0);
+    assert.equal(fs.readFileSync(refreshFile, "utf8"), fixedRefresh);
+    fs.unlinkSync(refreshFile);
+    await assert.rejects(() => signer.ensureRuntime(), /Fetch failed HTTP 404/);
+    assert.equal(requestCount, 1);
+    assert.equal(fs.existsSync(refreshFile), true);
+    const marked = JSON.parse(fs.readFileSync(refreshFile, "utf8"));
+    assert.equal(typeof marked.ts, "number");
+    assert.ok(marked.ts > Date.now() - 5000);
+  } finally {
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    if (origOrigin === undefined) delete process.env.MANGA_ORIGIN;
+    else process.env.MANGA_ORIGIN = origOrigin;
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    for (const name of Object.values(names)) {
+      try {
+        fs.unlinkSync(path.join(mainCacheDir, name));
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    try {
+      fs.unlinkSync(refreshFile);
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      fs.unlinkSync(metaFile);
+    } catch (_) {
+      /* ignore */
+    }
+    await closeServer(server);
+  }
+});
+
+test("chapterPages does not call sandbox images.map and converts host bytesData for sandbox D", async () => {
+  const metaFile = path.join(mainCacheDir, "meta.json");
+  const refreshFile = path.join(mainCacheDir, ".refresh-failed");
+  const names = {
+    wasmFile: "chartest.wasm",
+    spNKFile: "chartest.spNK.js",
+    cryptoFile: "chartest.crypto.js",
+    fingerprintFile: "chartest.fp.js",
+    clientFile: "chartest.client.js",
+  };
+  const spNKSource = `
+t.a0 = function() { return Promise.resolve(); };
+t.clearImageKeys = function() { return Promise.resolve(); };
+t.I = function() { return Promise.resolve('sig-chapter'); };
+t.D = function(urlPath, bytesData, buvid, platform, body) {
+  function probeRealm(value) {
+    if (!value || (typeof value !== 'object' && typeof value !== 'function')) return 'primitive';
+    try { return value.constructor.constructor('return typeof process')(); } catch (e) { return 'throw'; }
+  }
+  globalThis.__bytesDataProbe = probeRealm(bytesData);
+  globalThis.__bytesDataMarker = bytesData && bytesData.marker;
+  if (String(urlPath).indexOf('GetImageIndex') >= 0) {
+    const images = [
+      { path: 'p1.jpg', x: 800, y: 1200 },
+      { path: 'p2.jpg', x: 640, y: 960 }
+    ];
+    images.map = function() {
+      globalThis.__mapCalled = true;
+      throw new Error('sandbox map must not be called with a host callback');
+    };
+    return Promise.resolve({ images: images });
+  }
+  if (String(urlPath).indexOf('ImageToken') >= 0) {
+    const parsedBody = JSON.parse(body);
+    globalThis.__imageTokenUrls = parsedBody.urls;
+    return Promise.resolve([
+      { path: 'p1.jpg', complete_url: 'https://i0.hdslb.com/p1.jpg', hit_encrpyt: false },
+      { path: 'p2.jpg', complete_url: 'https://i0.hdslb.com/p2.jpg', hit_encrpyt: true }
+    ]);
+  }
+  return Promise.resolve({});
+};
+`;
+  for (const [key, name] of Object.entries(names)) {
+    let content = "/* chartest stub */\n";
+    if (key === "wasmFile") content = "chartest-wasm-bytes";
+    else if (key === "spNKFile") content = spNKSource;
+    else if (key === "cryptoFile") {
+      content =
+        "globalThis.CdnCryptoSDK = { installSDK: function(){ return { m2: function(){ return Promise.resolve('m2token'); } }; } };\n";
+    }
+    fs.writeFileSync(path.join(mainCacheDir, name), content);
+  }
+  const meta = Object.assign(
+    { version: signer.META_VERSION, ready: true, sn: "CHARTEST", updatedAt: "chartest-" + Date.now() },
+    names
+  );
+  fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2));
+  try {
+    fs.unlinkSync(refreshFile);
+  } catch (_) {
+    /* ignore */
+  }
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: 0, bytesData: { marker: "ok" } }));
+    });
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  const origOrigin = process.env.MANGA_ORIGIN;
+  const origCookie = signer.SESSION.cookie;
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  process.env.MANGA_ORIGIN = "https://127.0.0.1:" + port;
+  signer.SESSION.cookie = "";
+  signer.SESSION.proxy = "";
+  signer.SESSION.noProxy = "";
+  signer.resetProxyStateForTest();
+  try {
+    signer.resetApiCalls();
+    const result = await signer.COMMANDS["chapter-pages"]({ ep_id: 4321 });
+    const rt = await signer.runtime(meta);
+    assert.equal(result.ep_id, 4321);
+    assert.equal(result.count, 2);
+    assert.equal(result.pages[0].path, "p1.jpg");
+    assert.equal(result.pages[0].url, "https://i0.hdslb.com/p1.jpg?code=DanmakuInfo");
+    assert.equal(result.pages[0].encrypted, false);
+    assert.equal(result.pages[1].path, "p2.jpg");
+    assert.equal(result.pages[1].encrypted, true);
+    assert.equal(vm.runInContext("globalThis.__mapCalled", rt.ctx), undefined);
+    assert.equal(vm.runInContext("globalThis.__bytesDataProbe", rt.ctx), "undefined");
+    assert.equal(vm.runInContext("globalThis.__bytesDataMarker", rt.ctx), "ok");
+    assert.equal(
+      vm.runInContext("globalThis.__imageTokenUrls", rt.ctx),
+      JSON.stringify(["p1.jpg", "p2.jpg"])
+    );
+    assert.equal(signer.getApiCalls(), 2);
+  } finally {
+    signer.SESSION.cookie = origCookie;
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    if (origOrigin === undefined) delete process.env.MANGA_ORIGIN;
+    else process.env.MANGA_ORIGIN = origOrigin;
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    for (const name of Object.values(names)) {
+      try {
+        fs.unlinkSync(path.join(mainCacheDir, name));
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    try {
+      fs.unlinkSync(refreshFile);
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      fs.unlinkSync(metaFile);
+    } catch (_) {
+      /* ignore */
+    }
+    await closeServer(server);
+  }
+});
+
+test("bootstrap validates freshly downloaded runtime before publishing ready meta and downloads assets in parallel", async () => {
+  const metaFile = path.join(mainCacheDir, "meta.json");
+  const refreshFile = path.join(mainCacheDir, ".refresh-failed");
+  for (const file of [metaFile, refreshFile]) {
+    try {
+      fs.unlinkSync(file);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  let spNKMode = "invalid";
+  let assetActive = 0;
+  let maxAssetActive = 0;
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    req.resume();
+    const urlPath = req.url.split("?")[0];
+    const send = (status, body, type) => {
+      res.writeHead(status, { "Content-Type": type || "text/plain" });
+      res.end(body);
+    };
+    if (urlPath === "/detail/mc25969") {
+      send(
+        200,
+        '<!doctype html><script src="https://127.0.0.1:' +
+          port +
+          '/static/js/bili.abc123.js"></script><script src="https://127.0.0.1:' +
+          port +
+          '/static/js/detail.def456.js"></script>',
+        "text/html"
+      );
+      return;
+    }
+    if (urlPath === "/static/js/bili.abc123.js") {
+      const pad = "x".repeat(1500);
+      const spNKCore =
+        spNKMode === "invalid"
+          ? "t.onlyExport = 1;"
+          : "t.I = function() { return Promise.resolve('sig-bs'); }; t.D = function() { return Promise.resolve({}); };";
+      const spNKBody = spNKCore + "/*" + pad + "*/";
+      const biliJs =
+        'var pub = "//127.0.0.1:' +
+        port +
+        '/bfs/manga-static/manga-pc/static/js/";\n' +
+        'var mods = { nPab: (e) => { return "manga.wasm"; }, spNK: (e, t, n) => {' +
+        spNKBody +
+        "} };\n";
+      send(200, biliJs, "application/javascript");
+      return;
+    }
+    if (urlPath === "/static/js/detail.def456.js") {
+      const detailJs =
+        'var fp = "fingerprint.abcdef123456.js";\n' +
+        'var cl = "client.abcdef123456.js";\n' +
+        'var cr = "https://127.0.0.1:' +
+        port +
+        '/blackboard/static/crypto.js";\n';
+      send(200, detailJs, "application/javascript");
+      return;
+    }
+    if (
+      urlPath === "/bfs/manga-static/manga-pc/manga.wasm" ||
+      urlPath === "/bfs/manga-static/manga-pc/static/protection/fingerprint.abcdef123456.js" ||
+      urlPath === "/bfs/manga-static/manga-pc/static/protection/client.abcdef123456.js" ||
+      urlPath === "/blackboard/static/crypto.js"
+    ) {
+      assetActive++;
+      if (assetActive > maxAssetActive) maxAssetActive = assetActive;
+      setTimeout(() => {
+        assetActive--;
+        let body = "/* protection asset */";
+        if (urlPath.endsWith("manga.wasm")) body = "fake-wasm-bytes";
+        else if (urlPath.endsWith("crypto.js")) {
+          body =
+            "globalThis.CdnCryptoSDK = { installSDK: function() { return { m2: function() { return Promise.resolve('m2'); } }; } };";
+        }
+        send(200, body, "application/octet-stream");
+      }, 60);
+      return;
+    }
+    send(404, "not found");
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  const origOrigin = process.env.MANGA_ORIGIN;
+  const origSn = process.env.MANGA_SN;
+  const origCookie = signer.SESSION.cookie;
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  process.env.MANGA_ORIGIN = "https://127.0.0.1:" + port;
+  process.env.MANGA_SN = "BOOTSN";
+  signer.SESSION.cookie = "";
+  signer.SESSION.proxy = "";
+  signer.SESSION.noProxy = "";
+  signer.resetProxyStateForTest();
+  let successMeta = null;
+  try {
+    await assert.rejects(
+      () => signer.bootstrap(true),
+      /spNK module is missing required I\/D exports/
+    );
+    assert.equal(fs.existsSync(metaFile), false, "failed validation must not write ready meta");
+    assert.equal(fs.existsSync(refreshFile), false);
+
+    maxAssetActive = 0;
+    spNKMode = "valid";
+    successMeta = await signer.bootstrap(true);
+    assert.equal(successMeta.ready, true);
+    assert.equal(successMeta.sn, "BOOTSN");
+    assert.equal(signer.metaReady(successMeta), true);
+    assert.ok(maxAssetActive >= 2, "asset downloads should run in parallel, max active=" + maxAssetActive);
+    const onDisk = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+    assert.equal(onDisk.ready, true);
+    assert.equal(onDisk.sn, "BOOTSN");
+  } finally {
+    signer.SESSION.cookie = origCookie;
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    if (origOrigin === undefined) delete process.env.MANGA_ORIGIN;
+    else process.env.MANGA_ORIGIN = origOrigin;
+    if (origSn === undefined) delete process.env.MANGA_SN;
+    else process.env.MANGA_SN = origSn;
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    if (successMeta) {
+      for (const key of ["wasmFile", "spNKFile", "fingerprintFile", "clientFile", "cryptoFile"]) {
+        try {
+          fs.unlinkSync(path.join(mainCacheDir, successMeta[key]));
+        } catch (_) {
+          /* ignore */
+        }
+      }
+    }
+    for (const name of ["manga.wasm", "crypto.js", "fingerprint.abcdef123456.js", "client.abcdef123456.js"]) {
+      try {
+        fs.unlinkSync(path.join(mainCacheDir, name));
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    try {
+      for (const name of fs.readdirSync(mainCacheDir)) {
+        if (/^spNK\.[0-9a-f]+\.body\.js$/.test(name)) {
+          fs.unlinkSync(path.join(mainCacheDir, name));
+        }
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      fs.unlinkSync(refreshFile);
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      fs.unlinkSync(metaFile);
+    } catch (_) {
+      /* ignore */
+    }
+    await closeServer(server);
+  }
+});
+
 test.after(() => {
+  for (const [name, value] of Object.entries(SAVED_HOST_ENV)) {
+    process.env[name] = value;
+  }
   try {
     fs.rmSync(baseTmpDir, { recursive: true, force: true });
   } catch (_) {

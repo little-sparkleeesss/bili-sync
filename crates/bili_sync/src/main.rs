@@ -114,7 +114,11 @@ async fn init() -> Result<(Arc<BiliClient>, DatabaseConnection, LogHelper)> {
     VersionedConfig::init(&connection).await.context("配置初始化失败")?;
     info!("配置初始化完成");
 
-    Ok((Arc::new(BiliClient::new()), connection, log_writer))
+    Ok((
+        Arc::new(BiliClient::try_new().context("初始化 B 站客户端失败")?),
+        connection,
+        log_writer,
+    ))
 }
 
 async fn handle_shutdown(connection: DatabaseConnection, tracker: TaskTracker, token: CancellationToken) {

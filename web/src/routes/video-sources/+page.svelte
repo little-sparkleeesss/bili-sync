@@ -95,10 +95,6 @@
 	let mangaPreviewLoading = false;
 	let mangaAutoFilledPath = '';
 
-	function isAbsolutePath(path: string): boolean {
-		return path.startsWith('/') || path.startsWith('\\') || /^[a-zA-Z]:[\\/]/.test(path);
-	}
-
 	function handleMangaComicIdInput() {
 		mangaPreview = null;
 		const shouldClearPath = mangaAutoFilledPath !== '' && mangaForm.path === mangaAutoFilledPath;
@@ -211,20 +207,22 @@
 	async function saveEdit() {
 		if (!editingSource) return;
 
-		if (!editForm.path?.trim()) {
+		const trimmedPath = editForm.path.trim();
+		if (!trimmedPath) {
 			toast.error('路径不能为空');
 			return;
 		}
+		editForm.path = trimmedPath;
 		saving = true;
 		const isMangaEdit = editingType === 'manga';
 		try {
 			const payload: UpdateVideoSourceRequest = isMangaEdit
 				? {
-						path: editForm.path,
+						path: trimmedPath,
 						enabled: editForm.enabled
 					}
 				: {
-						path: editForm.path,
+						path: trimmedPath,
 						enabled: editForm.enabled,
 						rule: editForm.rule,
 						useDynamicApi: editForm.useDynamicApi,
@@ -239,12 +237,12 @@
 				sources[editingIdx] = isMangaEdit
 					? {
 							...sources[editingIdx],
-							path: editForm.path,
+							path: trimmedPath,
 							enabled: editForm.enabled
 						}
 					: {
 							...sources[editingIdx],
-							path: editForm.path,
+							path: trimmedPath,
 							enabled: editForm.enabled,
 							rule: editForm.rule,
 							useDynamicApi: editForm.useDynamicApi,
@@ -346,12 +344,12 @@
 			mangaPreview = response.data;
 			if (!mangaForm.path.trim()) {
 				try {
-					const pathResponse = await api.getDefaultPath('manga', response.data.title);
+					const pathResponse = await api.getDefaultPath('manga', response.data.title, true);
 					if (mangaForm.comic_id.trim() !== comicId) {
 						return;
 					}
-					if (!mangaForm.path.trim() && pathResponse.data) {
-						if (isAbsolutePath(pathResponse.data)) {
+					if (!mangaForm.path.trim()) {
+						if (pathResponse.data) {
 							mangaForm.path = pathResponse.data;
 							mangaAutoFilledPath = pathResponse.data;
 						} else {
@@ -380,48 +378,62 @@
 		adding = true;
 		try {
 			switch (addDialogType) {
-				case 'favorites':
-					if (!favoriteForm.fid || !favoriteForm.path.trim()) {
+				case 'favorites': {
+					const path = favoriteForm.path.trim();
+					if (!favoriteForm.fid || !path) {
 						toast.error('请填写完整的收藏夹信息');
 						return;
 					}
+					favoriteForm.path = path;
 					await api.insertFavorite({
 						fid: parseInt(favoriteForm.fid),
-						path: favoriteForm.path
+						path
 					});
 					break;
-				case 'collections':
-					if (!collectionForm.sid || !collectionForm.mid || !collectionForm.path.trim()) {
+				}
+				case 'collections': {
+					const path = collectionForm.path.trim();
+					if (!collectionForm.sid || !collectionForm.mid || !path) {
 						toast.error('请填写完整的合集信息');
 						return;
 					}
+					collectionForm.path = path;
 					await api.insertCollection({
 						sid: parseInt(collectionForm.sid),
 						mid: parseInt(collectionForm.mid),
 						collection_type: parseInt(collectionForm.collection_type),
-						path: collectionForm.path
+						path
 					});
 					break;
-				case 'submissions':
-					if (!submissionForm.upper_id || !submissionForm.path.trim()) {
+				}
+				case 'submissions': {
+					const path = submissionForm.path.trim();
+					if (!submissionForm.upper_id || !path) {
 						toast.error('请填写完整的用户投稿信息');
 						return;
 					}
+					submissionForm.path = path;
 					await api.insertSubmission({
 						upper_id: parseInt(submissionForm.upper_id),
-						path: submissionForm.path
+						path
 					});
 					break;
-				case 'manga':
-					if (!mangaForm.comic_id.trim() || !mangaForm.path.trim()) {
+				}
+				case 'manga': {
+					const comicId = mangaForm.comic_id.trim();
+					const path = mangaForm.path.trim();
+					if (!comicId || !path) {
 						toast.error('请填写完整的漫画信息');
 						return;
 					}
+					mangaForm.comic_id = comicId;
+					mangaForm.path = path;
 					await api.insertManga({
-						comic_id: mangaForm.comic_id.trim(),
-						path: mangaForm.path
+						comic_id: comicId,
+						path
 					});
 					break;
+				}
 			}
 
 			toast.success('添加成功');

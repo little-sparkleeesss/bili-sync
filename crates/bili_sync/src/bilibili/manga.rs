@@ -33,10 +33,39 @@ use crate::config::CONFIG_DIR;
 
 /// 内嵌的漫画签名 sidecar(Node + 站点 wasm).
 const MANGA_SIGNER_JS: &str = include_str!("../../../../scripts/manga-signer.cjs");
-/// sidecar 单次请求超时(含首次下载 wasm 的时间).
-const SIDECAR_TIMEOUT_SECS: u64 = 300;
+/// sidecar 单次请求的基础超时.
+///
+/// 首次调用需要 bootstrap(下载并解析站点资产、探测 SN 等), 串行多个 60s 级请求时
+/// 300s 可能不够, 这里提高到 600s 覆盖首次 bootstrap 与常规单命令开销.
+const SIDECAR_TIMEOUT_SECS: u64 = 600;
+/// 批量抓图时单页的最坏耗时预算: 下载(默认总超时 60s) + wasm 串行解密(每页最多 60s).
+const SIDECAR_IMAGE_TIMEOUT_SECS: u64 = 60;
 /// 常驻 worker 池容量(同时运行的签名器子进程上限).
 const SIDECAR_CONCURRENCY: usize = 2;
+/// 允许继承给签名器子进程的宿主环境变量白名单.
+///
+/// 只放 Node 运行时、TLS 证书与 sidecar 调优所需的变量;
+/// 严禁加入 `NODE_OPTIONS` / `NODE_PATH` / `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`
+/// 等可注入代码或改变模块解析的变量, 也不转发 `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`
+/// 等宿主动态链接器搜索路径(可能加载用户可写目录中的恶意库).
+const SIGNER_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "HOME",
+    "USERPROFILE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_USE_OPENSSL_CERT_STORE",
+    "MANGA_SN",
+    "MANGA_REQUEST_TOTAL_TIMEOUT_MS",
+    "MANGA_ORIGIN",
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+];
 /// 单个章节的页数上限, 用于防御远端 `image_count` 异常导致的超大分配与批量插库.
 pub const MAX_PAGES_PER_CHAPTER: u32 = 2000;
 
@@ -45,6 +74,8 @@ static SIDECAR_SEMAPHORE: Semaphore = Semaphore::const_new(SIDECAR_CONCURRENCY);
 static IDLE_WORKERS: OnceLock<std::sync::Mutex<Vec<Worker>>> = OnceLock::new();
 /// 尚未补扣的限流令牌欠账(挂在进程级计数上, 即使 worker 因异常销毁也不会丢失欠账).
 static PENDING_RATE_DEBT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 多预付但实际未使用的限流令牌信用: 下次预付前抵扣, 避免用负债务表示.
+static PENDING_RATE_CREDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 签名器落盘互斥锁: 每次启动 sidecar 前校验文件与内嵌版本一致, 避免外部删除/损坏后永久失败.
 static MANGA_SIGNER_LOCK: Mutex<()> = Mutex::const_new(());
 
@@ -194,6 +225,12 @@ struct Worker {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    /// 最近一次 NDJSON 交换是否已完整消费并校验响应.
+    ///
+    /// 初始为 true(尚未发出请求); 写请求行前置 false; 只有完整读到响应且校验 id/ok 后
+    /// (含 `ok:false` 业务失败)才置回 true. 若 future 在写出后/读响应中被取消, 该字段保持
+    /// false, `PoolGuard::drop` 会 kill 该 worker 而不是归还池, 避免下次调用读到旧响应.
+    exchange_complete: bool,
 }
 
 impl Drop for Worker {
@@ -214,17 +251,7 @@ impl Worker {
         cmd.arg(&signer).arg("serve");
         // 签名器会在沙箱中运行站点脚本, 清理继承环境, 尤其不能保留 NODE_OPTIONS(防止 preload 注入).
         cmd.env_clear();
-        for key in [
-            "PATH",
-            "TMPDIR",
-            "TMP",
-            "TEMP",
-            "SSL_CERT_FILE",
-            "SSL_CERT_DIR",
-            "SystemRoot",
-            "WINDIR",
-            "COMSPEC",
-        ] {
+        for key in SIGNER_ENV_ALLOWLIST {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
             }
@@ -250,6 +277,7 @@ impl Worker {
             stdin,
             stdout: BufReader::new(stdout),
             next_id: 1,
+            exchange_complete: true,
         })
     }
 }
@@ -257,12 +285,20 @@ impl Worker {
 /// 可放入空闲池的 worker 抽象(便于单测使用假 worker 验证池上限与许可释放顺序).
 trait PoolItem {
     fn is_alive(&mut self) -> bool;
+    /// 是否可安全复用(默认 true; 真实 Worker 要求最近一次交换已完整消费).
+    fn can_pool(&self) -> bool {
+        true
+    }
     fn kill(&mut self);
 }
 
 impl PoolItem for Worker {
     fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn can_pool(&self) -> bool {
+        self.exchange_complete
     }
 
     fn kill(&mut self) {
@@ -308,15 +344,17 @@ impl<'a, T: PoolItem> PoolGuard<'a, T> {
 
 impl<T: PoolItem> Drop for PoolGuard<'_, T> {
     fn drop(&mut self) {
-        // 未入池(已死亡或池满)时 worker 在 if 块结束时 drop: Worker::Drop 会 start_kill,
+        // 未入池(交换未完整消费, 已死亡或池满)时 worker 在 Drop::drop 结束前 kill/drop,
         // 随后字段 _permit 才 drop 释放许可.
-        if let Some(mut worker) = self.worker.take()
-            && worker.is_alive()
-        {
-            let mut idle = self.pool.lock().unwrap_or_else(|error| error.into_inner());
-            if idle.len() < self.capacity {
-                idle.push(worker);
+        if let Some(mut worker) = self.worker.take() {
+            if worker.can_pool() && worker.is_alive() {
+                let mut idle = self.pool.lock().unwrap_or_else(|error| error.into_inner());
+                if idle.len() < self.capacity {
+                    idle.push(worker);
+                    return;
+                }
             }
+            worker.kill();
         }
     }
 }
@@ -398,6 +436,132 @@ fn build_request_line(
     Ok(Value::Object(envelope).to_string())
 }
 
+/// fetch-images 参数里的并发度, 与 sidecar 行为保持一致: 缺省 2, 向下取整后 clamp 到 1..=4.
+fn sidecar_image_concurrency(args: &Value) -> u64 {
+    let raw = args
+        .get("concurrency")
+        .and_then(|value| match value {
+            Value::Number(number) => number.as_i64().or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .map(|value| value.floor() as i64)
+            }),
+            Value::String(text) => text.trim().parse::<i64>().ok(),
+            _ => None,
+        })
+        .unwrap_or(2);
+    raw.clamp(1, 4) as u64
+}
+
+/// 按命令与参数计算 sidecar 单次请求超时.
+///
+/// `fetch-images` 的耗时随页数线性增长: 并发下载最坏 `ceil(n/conc)` 波, 每波每页
+/// 下载可能等到 60s 总超时; 加密页解密在 sidecar 内串行执行, 每页也可能等到 60s.
+/// 因此预算 = 基础超时(覆盖首次 bootstrap/收尾) + (`ceil(n/conc)` + n) * 60s.
+/// 其他命令保持基础超时, 足够覆盖 bootstrap 与常规请求.
+fn sidecar_timeout(command: &str, args: &Value) -> Duration {
+    let base = SIDECAR_TIMEOUT_SECS;
+    if command != "fetch-images" {
+        return Duration::from_secs(base);
+    }
+    let image_count = args
+        .get("images")
+        .and_then(Value::as_array)
+        .map_or(0u64, |images| u64::try_from(images.len()).unwrap_or(u64::MAX));
+    let concurrency = sidecar_image_concurrency(args);
+    let download_waves = image_count.div_ceil(concurrency);
+    let extra_seconds = download_waves
+        .saturating_add(image_count)
+        .saturating_mul(SIDECAR_IMAGE_TIMEOUT_SECS);
+    Duration::from_secs(base.saturating_add(extra_seconds))
+}
+
+/// 预期会发出 Twirp 请求的命令: 派发前预付 1 个限流令牌.
+///
+/// `fetch-images` 稳态只下载/解密 CDN 图片(`api_calls=0`), 不预付; 未知命令同样不预付.
+fn prepaid_twirp_calls(command: &str) -> u64 {
+    match command {
+        "comic-detail" | "chapter-pages" => 1,
+        _ => 0,
+    }
+}
+
+/// 命令失败(超时/IO/协议损坏等拿不到响应 `api_calls`)时的保守 Twirp 调用数估算.
+fn estimated_twirp_calls(command: &str) -> u64 {
+    match command {
+        // ComicDetail 单次请求.
+        "comic-detail" => 1,
+        // GetImageIndex + ImageToken 两次请求, 失败前可能已发出 1~2 次, 按 2 保守估算.
+        "chapter-pages" => 2,
+        // fetch-images 稳态为 0, 但首次 bootstrap / 资产刷新可能发出探测请求; 失败时按 1 估算.
+        "fetch-images" => 1,
+        // 其他/早拒命令按 1 次保守估算.
+        _ => 1,
+    }
+}
+
+/// 尝试消费一个之前多等的限流信用; 有信用返回 true(本次无需再等待预付令牌).
+fn consume_rate_credit() -> bool {
+    let mut current = PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        if current == 0 {
+            return false;
+        }
+        match PENDING_RATE_CREDIT.compare_exchange_weak(
+            current,
+            current - 1,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// 记录一次命令实际(或保守估算)的 Twirp 调用数, 扣除本次预留/预付的令牌:
+/// - 调用数多于预付: 差额记入 `PENDING_RATE_DEBT`, 由后续派发补等;
+/// - 调用数少于预付: 差额退回 `PENDING_RATE_CREDIT`, 下次预付时抵扣(不产生负债务).
+fn record_rate_usage(actual_calls: u64, reserved_prepaid: u64) {
+    if actual_calls > reserved_prepaid {
+        PENDING_RATE_DEBT.fetch_add(actual_calls - reserved_prepaid, std::sync::atomic::Ordering::AcqRel);
+    } else if actual_calls < reserved_prepaid {
+        PENDING_RATE_CREDIT.fetch_add(reserved_prepaid - actual_calls, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// 等待限流令牌的 RAII guard: 保存尚未真正等待的令牌数.
+///
+/// 若 future 在 `wait_rate_limit().await` 中被取消/展开, Drop 会把剩余量加回
+/// `PENDING_RATE_DEBT`, 避免 `swap(0)` 取出的欠账丢失; 正常等待完必须 `disarm`.
+struct RateWaitGuard {
+    remaining: u64,
+}
+
+impl RateWaitGuard {
+    fn new(remaining: u64) -> Self {
+        Self { remaining }
+    }
+
+    /// 完成一次等待后扣减剩余量(在 `.await` 返回之后调用, 取消时不会误扣).
+    fn mark_waited(&mut self) {
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+
+    fn disarm(&mut self) {
+        self.remaining = 0;
+    }
+}
+
+impl Drop for RateWaitGuard {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            PENDING_RATE_DEBT.fetch_add(self.remaining, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
 /// 在单个 worker 上执行一次 NDJSON 请求.
 ///
 async fn execute_on_worker(
@@ -406,27 +570,45 @@ async fn execute_on_worker(
     args: &Value,
     context: &MangaContext<'_>,
 ) -> Result<Value> {
-    // 先原子取走上次响应欠下的限流令牌并还清(与预扣的 1 个合并为欠账 + 1 次), 避免与其它并发 worker 重复记账.
+    // 只对预期发 Twirp 请求的命令预付 1 个令牌; 可用之前多等的信用抵扣.
+    let reserved_prepaid = prepaid_twirp_calls(command);
+    let credit_applied = reserved_prepaid > 0 && consume_rate_credit();
+    let prepaid_now = if credit_applied { 0 } else { reserved_prepaid };
+    // 原子取走上次响应欠下的限流令牌, 与本次预付合并等待.
     let debt = PENDING_RATE_DEBT.swap(0, std::sync::atomic::Ordering::AcqRel);
-    for _ in 0..debt.saturating_add(1) {
+    let wait_count = debt.saturating_add(prepaid_now);
+    let mut wait_guard = RateWaitGuard::new(wait_count);
+    for _ in 0..wait_count {
         context.bili_client.wait_rate_limit().await;
+        wait_guard.mark_waited();
     }
+    wait_guard.disarm();
 
     let id = worker.next_id;
     worker.next_id = worker.next_id.wrapping_add(1).max(1);
     let proxy = effective_proxy_env();
     let no_proxy = effective_no_proxy_env();
-    let mut line = build_request_line(
+    let mut line = match build_request_line(
         id,
         command,
         args,
         context.credential,
         proxy.as_deref(),
         no_proxy.as_deref(),
-    )
-    .map_err(|error| anyhow!("{error:#}"))?;
+    ) {
+        Ok(line) => line,
+        Err(error) => {
+            // 请求尚未发出, 退还本次预留的预付令牌.
+            record_rate_usage(0, reserved_prepaid);
+            return Err(anyhow!("{error:#}"));
+        }
+    };
     line.push('\n');
 
+    let timeout = sidecar_timeout(command, args);
+    // 从这里开始写出请求并等待响应, 直到完整校验响应前任务都可能被取消;
+    // 标记交换未完成, 使 PoolGuard::drop 丢弃(不归还)该 worker.
+    worker.exchange_complete = false;
     let exchange = async {
         worker.stdin.write_all(line.as_bytes()).await?;
         worker.stdin.flush().await?;
@@ -440,26 +622,47 @@ async fn execute_on_worker(
         }
         Ok::<String, std::io::Error>(response_line)
     };
-    let response_line = tokio::time::timeout(Duration::from_secs(SIDECAR_TIMEOUT_SECS), exchange)
-        .await
-        .map_err(|_| worker_io_err(format!("命令 {command} 执行超时({SIDECAR_TIMEOUT_SECS}s)")))?
-        .map_err(|error| worker_io_err(format!("命令 {command} 管道通信失败: {error}")))?;
+    let response_line = match tokio::time::timeout(timeout, exchange).await {
+        Ok(Ok(response_line)) => response_line,
+        Ok(Err(error)) => {
+            record_rate_usage(estimated_twirp_calls(command), reserved_prepaid);
+            return Err(worker_io_err(format!("命令 {command} 管道通信失败: {error}")));
+        }
+        Err(_) => {
+            record_rate_usage(estimated_twirp_calls(command), reserved_prepaid);
+            return Err(worker_io_err(format!(
+                "命令 {command} 执行超时({}s)",
+                timeout.as_secs()
+            )));
+        }
+    };
 
-    let resp: Value = serde_json::from_str(response_line.trim())
-        .map_err(|error| worker_io_err(format!("签名器输出不是合法 JSON: {error}")))?;
+    let resp: Value = match serde_json::from_str(response_line.trim()) {
+        Ok(resp) => resp,
+        Err(error) => {
+            record_rate_usage(estimated_twirp_calls(command), reserved_prepaid);
+            return Err(worker_io_err(format!("签名器输出不是合法 JSON: {error}")));
+        }
+    };
     let resp_id = resp.get("id").and_then(Value::as_u64);
     if resp_id != Some(id) {
+        record_rate_usage(estimated_twirp_calls(command), reserved_prepaid);
         return Err(worker_io_err(format!(
             "签名器响应 id 不匹配(期望 {id}, 实际 {})",
             resp_id.map_or_else(|| "非整数".to_string(), |v| v.to_string())
         )));
     }
     if !resp.get("ok").is_some_and(Value::is_boolean) {
+        record_rate_usage(estimated_twirp_calls(command), reserved_prepaid);
         return Err(worker_io_err("签名器响应缺少布尔型 ok 字段"));
     }
+    // 已完整读取并校验本次响应(id 与 ok 均合法): 即使 ok:false 业务失败,
+    // NDJSON 交换也已完整, worker 可安全复用.
+    worker.exchange_complete = true;
+
     // 即便本次业务失败, 已发出的 API 请求数仍要记账到下次派发前补扣.
     let api_calls = resp.get("api_calls").and_then(Value::as_u64).unwrap_or(1);
-    PENDING_RATE_DEBT.fetch_add(api_calls.saturating_sub(1), std::sync::atomic::Ordering::AcqRel);
+    record_rate_usage(api_calls, reserved_prepaid);
 
     if resp["ok"].as_bool() != Some(true) {
         let message = resp.get("error").and_then(Value::as_str).unwrap_or("未知错误");
@@ -511,7 +714,7 @@ async fn run_sidecar_once(command: &str, args: &Value, context: &MangaContext<'_
         let mut idle = idle_workers().lock().unwrap_or_else(|error| error.into_inner());
         idle.pop()
     };
-    if worker.as_mut().is_some_and(|w| !w.is_alive()) {
+    if worker.as_mut().is_some_and(|w| !w.is_alive() || !w.can_pool()) {
         worker = None;
     }
     let worker = match worker {
@@ -744,17 +947,95 @@ fn json_i64(value: &Value) -> Option<i64> {
     }
 }
 
+/// 10 位秒级时间戳(< 1e11)与 13 位毫秒级时间戳(>= 1e11)的量级分界.
+const TIMESTAMP_MILLIS_THRESHOLD: i64 = 100_000_000_000;
+
+fn beijing_naive_to_utc(naive: NaiveDateTime) -> Option<DateTime<Utc>> {
+    let beijing = FixedOffset::east_opt(8 * 3600).expect("valid beijing offset");
+    beijing
+        .from_local_datetime(&naive)
+        .single()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// 按绝对值量级把整数时间戳解释为秒或毫秒(兼容负值与 i64 边界).
+fn timestamp_from_scaled_i64(raw: i64) -> Option<DateTime<Utc>> {
+    if raw.unsigned_abs() >= TIMESTAMP_MILLIS_THRESHOLD as u64 {
+        DateTime::from_timestamp_millis(raw)
+    } else {
+        DateTime::from_timestamp(raw, 0)
+    }
+}
+
+/// 解析浮点/小数时间戳: 按量级判断秒或毫秒, 非法值/越界返回 None.
+fn timestamp_from_f64(raw: f64) -> Option<DateTime<Utc>> {
+    if !raw.is_finite() {
+        return None;
+    }
+    if raw.abs() >= TIMESTAMP_MILLIS_THRESHOLD as f64 {
+        let millis = raw.trunc();
+        if !(i64::MIN as f64..=i64::MAX as f64).contains(&millis) {
+            return None;
+        }
+        return DateTime::from_timestamp_millis(millis as i64);
+    }
+    let whole = raw.floor();
+    if !(i64::MIN as f64..=i64::MAX as f64).contains(&whole) {
+        return None;
+    }
+    let mut seconds = whole as i64;
+    let mut nanos = ((raw - whole) * 1_000_000_000.0).round();
+    if nanos >= 1_000_000_000.0 {
+        nanos -= 1_000_000_000.0;
+        seconds = seconds.checked_add(1)?;
+    }
+    DateTime::from_timestamp(seconds, nanos.clamp(0.0, 999_999_999.0) as u32)
+}
+
+/// 解析字符串浮点时间戳(如 `"1757246461.5"`); 仅接受十进制小数形式.
+fn parse_pubtime_float_str(raw: &str) -> Option<DateTime<Utc>> {
+    let unsigned = raw.strip_prefix('-').or_else(|| raw.strip_prefix('+')).unwrap_or(raw);
+    if !unsigned.contains('.') || !unsigned.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.') {
+        return None;
+    }
+    let value = raw.parse::<f64>().ok()?;
+    timestamp_from_f64(value)
+}
+
+fn parse_pubtime_number(number: &serde_json::Number) -> Option<DateTime<Utc>> {
+    if let Some(raw) = number.as_i64() {
+        return timestamp_from_scaled_i64(raw);
+    }
+    if let Some(raw) = number.as_u64() {
+        return i64::try_from(raw).ok().and_then(timestamp_from_scaled_i64);
+    }
+    number.as_f64().and_then(timestamp_from_f64)
+}
+
+/// 解析 `pub_time` 字段: 兼容 JSON 字符串、JSON 数字(秒/毫秒)以及 null/缺失.
+fn parse_pubtime_value(value: &Value) -> Option<DateTime<Utc>> {
+    match value {
+        Value::String(text) => parse_pubtime(text),
+        Value::Number(number) => parse_pubtime_number(number),
+        _ => None,
+    }
+}
+
 fn parse_pubtime(raw: &str) -> Option<DateTime<Utc>> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
-    // 首选: 站点返回 "2026-09-07 12:01:01"(北京时间, 无时区)
-    if let Ok(naive) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
-        let beijing = FixedOffset::east_opt(8 * 3600).expect("valid beijing offset");
-        if let Some(dt) = beijing.from_local_datetime(&naive).single() {
-            return Some(dt.with_timezone(&Utc));
-        }
+    // 首选: 站点返回 "2026-09-07 12:01:01"(北京时间, 无时区), 兼容带小数秒的格式.
+    if let Ok(naive) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
+        && let Some(dt) = beijing_naive_to_utc(naive)
+    {
+        return Some(dt);
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f")
+        && let Some(dt) = beijing_naive_to_utc(naive)
+    {
+        return Some(dt);
     }
     // 兼容 RFC3339(带时区偏移或 Z)
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
@@ -776,12 +1057,13 @@ fn parse_pubtime(raw: &str) -> Option<DateTime<Utc>> {
             _ => {}
         }
     }
-    None
+    // 可选: 字符串浮点时间戳
+    parse_pubtime_float_str(raw)
 }
 
 /// 解析章节发布时间; 缺失或非法时回退到稳定的 UNIX_EPOCH 哨兵值(绝不用 `Utc::now()`, 避免推高 `latest_row_at`).
-fn resolve_pubtime(raw: &str, comic_id: &str, ep_id: i64) -> DateTime<Utc> {
-    parse_pubtime(raw).unwrap_or_else(|| {
+fn resolve_pubtime(raw: &Value, comic_id: &str, ep_id: i64) -> DateTime<Utc> {
+    parse_pubtime_value(raw).unwrap_or_else(|| {
         warn!(
             "漫画 {} 章节 {} 缺少有效的 pub_time, 回退为 1970-01-01",
             comic_id, ep_id
@@ -851,7 +1133,7 @@ fn parse_comic_detail_value(result: &Value, comic_id: &str) -> Result<MangaComic
         // 部分章节解析失败时不能静默跳过: 全量同步用它做差集, 误漏会导致本地章节被误删
         let ep_id = parse_episode_id(&item["id"])
             .ok_or_else(|| anyhow!("漫画 {comic_id} 详情中存在缺少有效 id 的章节(接口格式异常)"))?;
-        let pubtime = resolve_pubtime(item["pub_time"].as_str().unwrap_or_default(), comic_id, ep_id);
+        let pubtime = resolve_pubtime(&item["pub_time"], comic_id, ep_id);
         episodes.push(MangaEpisode {
             ep_id: ep_id.to_string(),
             ord: json_f64(&item["ord"]).unwrap_or_default(),
@@ -1598,7 +1880,95 @@ mod tests {
         assert!(parse_pubtime("123").is_none());
         assert!(parse_pubtime("12345678901234").is_none());
         assert!(parse_pubtime("-1").is_none());
-        assert_eq!(resolve_pubtime("invalid", "1", 2), DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(resolve_pubtime(&json!("invalid"), "1", 2), DateTime::<Utc>::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn parse_pubtime_value_supports_json_numbers_fractional_and_fallback() {
+        let expected = chrono::NaiveDate::from_ymd_opt(2026, 9, 7)
+            .unwrap()
+            .and_hms_opt(4, 1, 1)
+            .unwrap()
+            .and_utc();
+
+        // JSON number 秒/毫秒(含浮点形式)
+        let seconds = DateTime::from_timestamp(1757246461, 0).unwrap();
+        assert_eq!(parse_pubtime_value(&json!(1757246461)), Some(seconds));
+        assert_eq!(parse_pubtime_value(&json!(1757246461.0)), Some(seconds));
+        assert_eq!(
+            parse_pubtime_value(&json!(1757246461000i64)),
+            DateTime::from_timestamp_millis(1757246461000)
+        );
+        assert_eq!(
+            parse_pubtime_value(&json!(1757246461000.0)),
+            DateTime::from_timestamp_millis(1757246461000)
+        );
+
+        // 带小数秒的北京时间格式
+        assert_eq!(parse_pubtime("2026-09-07 12:01:01.000"), Some(expected));
+        assert_eq!(parse_pubtime_value(&json!("2026-09-07 12:01:01.000")), Some(expected));
+        let with_millis = chrono::NaiveDate::from_ymd_opt(2026, 9, 7)
+            .unwrap()
+            .and_hms_milli_opt(4, 1, 1, 123)
+            .unwrap()
+            .and_utc();
+        assert_eq!(parse_pubtime("2026-09-07 12:01:01.123"), Some(with_millis));
+
+        // RFC3339 与数字字符串
+        assert_eq!(parse_pubtime_value(&json!("2026-09-07T12:01:01+08:00")), Some(expected));
+        assert_eq!(parse_pubtime_value(&json!("2026-09-07T04:01:01Z")), Some(expected));
+        assert_eq!(parse_pubtime_value(&json!("1757246461")), Some(seconds));
+        assert_eq!(
+            parse_pubtime_value(&json!("1757246461000")),
+            DateTime::from_timestamp_millis(1757246461000)
+        );
+        // 可选: 字符串浮点时间戳
+        assert_eq!(
+            parse_pubtime_value(&json!("1757246461.5")),
+            DateTime::from_timestamp(1757246461, 500_000_000)
+        );
+
+        // 负值/越界边界安全处理
+        assert_eq!(parse_pubtime_value(&json!(-1)), DateTime::from_timestamp(-1, 0));
+        assert_eq!(
+            parse_pubtime_value(&json!(-1757246461000i64)),
+            DateTime::from_timestamp_millis(-1757246461000)
+        );
+        assert!(parse_pubtime_value(&json!(u64::MAX)).is_none());
+        assert!(parse_pubtime_value(&json!(1e30)).is_none());
+
+        // null/非法格式回退 UNIX_EPOCH
+        assert_eq!(parse_pubtime_value(&Value::Null), None);
+        assert_eq!(parse_pubtime_value(&json!({ "seconds": 1 })), None);
+        assert_eq!(parse_pubtime_value(&json!("invalid")), None);
+        assert_eq!(resolve_pubtime(&Value::Null, "1", 2), DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(resolve_pubtime(&json!("invalid"), "1", 2), DateTime::<Utc>::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn parse_comic_detail_accepts_numeric_and_fractional_pubtime() {
+        let mut value = sample_comic_detail();
+        value["ep_list"][0]["pub_time"] = json!(1757246461000i64);
+        value["ep_list"][1]["pub_time"] = json!("2026-09-07 12:01:01.000");
+        let comic = parse_comic_detail_value(&value, "1").unwrap();
+        assert_eq!(
+            comic.episodes[0].pubtime,
+            DateTime::from_timestamp_millis(1757246461000).unwrap()
+        );
+        assert_eq!(
+            comic.episodes[1].pubtime,
+            chrono::NaiveDate::from_ymd_opt(2026, 9, 7)
+                .unwrap()
+                .and_hms_opt(4, 1, 1)
+                .unwrap()
+                .and_utc()
+        );
+
+        value["ep_list"][0]["pub_time"] = Value::Null;
+        value["ep_list"][1]["pub_time"] = json!({ "seconds": 1 });
+        let comic = parse_comic_detail_value(&value, "1").unwrap();
+        assert_eq!(comic.episodes[0].pubtime, DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(comic.episodes[1].pubtime, DateTime::<Utc>::UNIX_EPOCH);
     }
 
     #[test]
@@ -1676,9 +2046,11 @@ mod tests {
         id: usize,
         alive: bool,
         killed: bool,
+        can_pool: bool,
         semaphore: Option<std::sync::Arc<Semaphore>>,
         alive_checked_while_permit_held: bool,
         dropped_while_permit_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        kill_observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl FakeWorker {
@@ -1687,9 +2059,11 @@ mod tests {
                 id,
                 alive: true,
                 killed: false,
+                can_pool: true,
                 semaphore: None,
                 alive_checked_while_permit_held: false,
                 dropped_while_permit_held: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                kill_observed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }
         }
 
@@ -1708,9 +2082,14 @@ mod tests {
             self.alive
         }
 
+        fn can_pool(&self) -> bool {
+            self.can_pool
+        }
+
         fn kill(&mut self) {
             self.killed = true;
             self.alive = false;
+            self.kill_observed.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -1847,5 +2226,211 @@ mod tests {
         drop(PoolGuard::new(worker, permit, &pool, 2));
         assert_eq!(pool.lock().unwrap().len(), 1);
         assert_eq!(semaphore.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn pool_guard_drops_incomplete_exchange_worker_without_pooling() {
+        let semaphore = std::sync::Arc::new(Semaphore::new(1));
+        let pool = std::sync::Mutex::new(Vec::new());
+        let permit = semaphore.acquire().await.unwrap();
+        let mut worker = FakeWorker::observing(7, std::sync::Arc::clone(&semaphore));
+        // 模拟请求已写出但响应未完整消费时 future 被取消: can_pool=false 的 worker 不能入池.
+        worker.can_pool = false;
+        let kill_observed = std::sync::Arc::clone(&worker.kill_observed);
+        let dropped_while_permit_held = std::sync::Arc::clone(&worker.dropped_while_permit_held);
+        drop(PoolGuard::new(worker, permit, &pool, 1));
+
+        assert!(pool.lock().unwrap().is_empty());
+        assert!(kill_observed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(dropped_while_permit_held.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn sidecar_timeout_scales_with_fetch_images_batch() {
+        let images: Vec<Value> = (0..16).map(|_| json!({})).collect();
+        let timeout = sidecar_timeout("fetch-images", &json!({ "images": images, "concurrency": 2 }));
+        // 16 页 / 并发 2: 8 波下载 * 60s + 串行解密 16 * 60s = 1440s, 再加基础/bootstrap 预算.
+        assert_eq!(
+            timeout,
+            Duration::from_secs(SIDECAR_TIMEOUT_SECS + (8 + 16) * SIDECAR_IMAGE_TIMEOUT_SECS)
+        );
+        assert!(timeout > Duration::from_secs(480));
+        assert!(timeout > Duration::from_secs(16 * SIDECAR_IMAGE_TIMEOUT_SECS));
+
+        // n=0 只保留基础超时
+        assert_eq!(
+            sidecar_timeout("fetch-images", &json!({ "images": [], "concurrency": 2 })),
+            Duration::from_secs(SIDECAR_TIMEOUT_SECS)
+        );
+        // 小批次: ceil(1/4)=1 波
+        assert_eq!(
+            sidecar_timeout("fetch-images", &json!({ "images": [{}], "concurrency": 99 })),
+            Duration::from_secs(SIDECAR_TIMEOUT_SECS + (1 + 1) * SIDECAR_IMAGE_TIMEOUT_SECS)
+        );
+        // 并发度 0 clamp 到 1; 缺省并发度按 2
+        assert_eq!(
+            sidecar_timeout("fetch-images", &json!({ "images": [{}, {}, {}], "concurrency": 0 })),
+            Duration::from_secs(SIDECAR_TIMEOUT_SECS + (3 + 3) * SIDECAR_IMAGE_TIMEOUT_SECS)
+        );
+        let four_pages: Vec<Value> = (0..4).map(|_| json!({})).collect();
+        assert_eq!(
+            sidecar_timeout("fetch-images", &json!({ "images": four_pages })),
+            Duration::from_secs(SIDECAR_TIMEOUT_SECS + (2 + 4) * SIDECAR_IMAGE_TIMEOUT_SECS)
+        );
+        // 其他命令使用基础超时
+        assert_eq!(
+            sidecar_timeout("comic-detail", &json!({ "comic_id": "1" })),
+            Duration::from_secs(SIDECAR_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn signer_env_allowlist_includes_sidecar_vars_and_blocks_injection() {
+        for required in [
+            "PATH",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "NODE_EXTRA_CA_CERTS",
+            "NODE_USE_OPENSSL_CERT_STORE",
+            "MANGA_SN",
+            "MANGA_REQUEST_TOTAL_TIMEOUT_MS",
+            "MANGA_ORIGIN",
+            "SystemRoot",
+        ] {
+            assert!(
+                SIGNER_ENV_ALLOWLIST.contains(&required),
+                "allowlist missing required env: {required}"
+            );
+        }
+        for forbidden in [
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+        ] {
+            assert!(
+                !SIGNER_ENV_ALLOWLIST.contains(&forbidden),
+                "allowlist must not include injectable env: {forbidden}"
+            );
+        }
+    }
+
+    static RATE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn reset_rate_state() {
+        PENDING_RATE_DEBT.store(0, std::sync::atomic::Ordering::SeqCst);
+        PENDING_RATE_CREDIT.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn rate_accounting_prepay_credit_and_failure_estimates() {
+        let _lock = RATE_TEST_LOCK.lock().await;
+        reset_rate_state();
+
+        assert_eq!(prepaid_twirp_calls("comic-detail"), 1);
+        assert_eq!(prepaid_twirp_calls("chapter-pages"), 1);
+        assert_eq!(prepaid_twirp_calls("fetch-images"), 0);
+        assert_eq!(prepaid_twirp_calls("unknown"), 0);
+        assert_eq!(estimated_twirp_calls("comic-detail"), 1);
+        assert_eq!(estimated_twirp_calls("chapter-pages"), 2);
+        assert_eq!(estimated_twirp_calls("fetch-images"), 1);
+
+        // comic-detail 预付 1, 实际 1: 无欠账无信用
+        record_rate_usage(1, prepaid_twirp_calls("comic-detail"));
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 实际 0 次(早拒): 预付退还为信用, 下次预付可抵扣
+        record_rate_usage(0, prepaid_twirp_calls("comic-detail"));
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(consume_rate_credit());
+        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!consume_rate_credit());
+        // 用信用抵扣后本次仍 0 次: 信用重新保留而不丢失
+        record_rate_usage(0, prepaid_twirp_calls("comic-detail"));
+        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // 用信用抵扣后本次实际 1 次: 信用被消费
+        assert!(consume_rate_credit());
+        record_rate_usage(1, prepaid_twirp_calls("chapter-pages"));
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // chapter-pages 预付 1, 实际 2 => 欠 1
+        record_rate_usage(2, prepaid_twirp_calls("chapter-pages"));
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // fetch-images 不预付: 实际 0 不增加, 实际 1 记完整 1
+        record_rate_usage(0, prepaid_twirp_calls("fetch-images"));
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 1);
+        record_rate_usage(1, prepaid_twirp_calls("fetch-images"));
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 失败路径估算: chapter-pages 估算 2 扣预付 1 => 再欠 1
+        reset_rate_state();
+        record_rate_usage(
+            estimated_twirp_calls("chapter-pages"),
+            prepaid_twirp_calls("chapter-pages"),
+        );
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // fetch-images 失败估算 1, 未预付 => 欠 1
+        record_rate_usage(
+            estimated_twirp_calls("fetch-images"),
+            prepaid_twirp_calls("fetch-images"),
+        );
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 并发信用抵扣不会出现负债务
+        reset_rate_state();
+        for _ in 0..4 {
+            record_rate_usage(0, prepaid_twirp_calls("comic-detail"));
+        }
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 4);
+        for _ in 0..4 {
+            assert!(consume_rate_credit());
+            record_rate_usage(1, prepaid_twirp_calls("comic-detail"));
+        }
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        reset_rate_state();
+    }
+
+    #[tokio::test]
+    async fn rate_wait_guard_restores_remaining_debt_on_cancel_and_disarms() {
+        let _lock = RATE_TEST_LOCK.lock().await;
+        reset_rate_state();
+
+        // 正常等待完并 disarm 后 drop 不再回填
+        let mut guard = RateWaitGuard::new(3);
+        guard.mark_waited();
+        guard.mark_waited();
+        guard.mark_waited();
+        guard.disarm();
+        drop(guard);
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 模拟等待 debt(2) + prepay(1) 过程中被取消: 完成 1 次等待后取消, 剩余 2 次应回填债务
+        PENDING_RATE_DEBT.store(2, std::sync::atomic::Ordering::SeqCst);
+        let cancelled = tokio::time::timeout(Duration::from_millis(20), async {
+            let debt = PENDING_RATE_DEBT.swap(0, std::sync::atomic::Ordering::SeqCst);
+            let prepaid_now = prepaid_twirp_calls("comic-detail");
+            let mut guard = RateWaitGuard::new(debt.saturating_add(prepaid_now));
+            guard.mark_waited();
+            std::future::pending::<()>().await;
+            guard.disarm();
+        })
+        .await;
+        assert!(cancelled.is_err());
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        reset_rate_state();
     }
 }

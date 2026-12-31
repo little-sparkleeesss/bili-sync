@@ -281,7 +281,19 @@ pub async fn download_unprocessed_videos(
             futures::future::ready(risk_control_related_error.is_none())
         })
         // 过滤掉没有触发风控的普通 Err，只保留正确返回的 Model
-        .filter_map(|res| futures::future::ready(res.ok()))
+        .filter_map(|res| match res {
+            Ok(model) => futures::future::ready(Some(model)),
+            Err(error) => {
+                // 风控错误已由上面的 take_while 记录并在流结束后 bail, 其余错误在此记录日志, 避免静默丢弃
+                let is_risk_control = error
+                    .downcast_ref::<BiliError>()
+                    .is_some_and(BiliError::is_risk_control_related);
+                if !is_risk_control {
+                    error!("处理视频失败: {:#}", error);
+                }
+                futures::future::ready(None)
+            }
+        })
         // 将成功返回的 Model 按十个一组合并
         .chunks(10);
     let mut download_notify_info = DownloadNotifyInfo::new(video_source.display_name().into());
@@ -990,8 +1002,24 @@ async fn manga_incremental_filter_ids(
     Ok(filter_ep_ids)
 }
 
+/// 计算本轮漫画增量筛选实际使用的 (是否首次扫描, 截止时间):
+/// 若存量水位已被推到未来(且已有行, 即非首次扫描), 说明上次真实扫描到 now 之间的章节可能被跳过,
+/// 本轮按首次扫描处理(传 UNIX_EPOCH 并返回 is_first_scan=true), 由调用方按 DB 已存在 bvid 做差集避免重复入库.
+fn effective_incremental_args(
+    is_first_scan: bool,
+    latest_row_at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (bool, chrono::DateTime<chrono::Utc>) {
+    if !is_first_scan && latest_row_at > now {
+        let epoch = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("UNIX_EPOCH is valid");
+        (true, epoch)
+    } else {
+        (is_first_scan, latest_row_at)
+    }
+}
+
 /// 刷新漫画源视频流并钳制水位:
-/// 1) 旧版本可能已把 latest_row_at 推到未来, 本轮筛选先按当前时间截断;
+/// 1) 旧版本可能已把 latest_row_at 推到未来, 本轮按首次扫描全量差集补回缺失章节, 避免永久漏章;
 /// 2) refresh_video_source 已忽略未来章节对水位的推进, 这里再兜底把仍大于当前时间的存量水位钳回当前时间.
 async fn refresh_manga_video_stream(
     video_source: &VideoSourceEnum,
@@ -1002,9 +1030,9 @@ async fn refresh_manga_video_stream(
     connection: &DatabaseConnection,
 ) -> Result<()> {
     let now = chrono::Utc::now();
-    let effective_latest = latest_row_at.min(now);
+    let (effective_first_scan, effective_latest) = effective_incremental_args(is_first_scan, latest_row_at, now);
     let filter_ep_ids =
-        manga_incremental_filter_ids(manga_id, comic, is_first_scan, effective_latest, connection).await?;
+        manga_incremental_filter_ids(manga_id, comic, effective_first_scan, effective_latest, connection).await?;
     let video_stream = comic_into_video_stream(comic.clone(), Some(filter_ep_ids));
     refresh_video_source(video_source, video_stream, connection).await?;
     let stored = manga::Entity::find_by_id(manga_id).one(connection).await?;
@@ -1021,7 +1049,7 @@ async fn refresh_manga_video_stream(
 }
 
 /// 用作品详情中的 image_count 在本地为未填充章节填充分页, 不发起任何网络请求, 也不执行规则过滤.
-async fn fill_manga_videos(
+pub(crate) async fn fill_manga_videos(
     video_source: &VideoSourceEnum,
     comic: &MangaComic,
     connection: &DatabaseConnection,
@@ -1033,6 +1061,7 @@ async fn fill_manga_videos(
     if videos_model.is_empty() {
         return Ok(());
     }
+    let now = chrono::Utc::now();
     let episodes = comic
         .episodes
         .iter()
@@ -1050,7 +1079,8 @@ async fn fill_manga_videos(
             );
             continue;
         };
-        if episode.is_locked {
+        // 未来排期章节(且未锁定)暂不填充, 避免提前进入下载; 发布后每轮扫描仍会查询未填充行并补填
+        if episode.is_locked || episode.pubtime > now {
             continue;
         }
         // 详情页数为 0 时先按 1 页临时填充, 由下载阶段 reconcile_pages 按真实页数校正
@@ -1218,8 +1248,12 @@ mod tests {
         };
         let first = manga_incremental_ep_ids(&comic, true, t0);
         assert_eq!(first.len(), 5);
+        // 未知 pubtime (epoch) 章节始终放行, 避免增量漏收
         let inc = manga_incremental_ep_ids(&comic, false, t0);
-        assert_eq!(inc, HashSet::from(["103".to_string(), "104".to_string()]));
+        assert_eq!(
+            inc,
+            HashSet::from(["103".to_string(), "104".to_string(), "105".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -1516,6 +1550,167 @@ mod tests {
             "legacy future watermark must be clamped, got {}",
             reloaded.latest_row_at
         );
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn effective_incremental_args_resets_legacy_future_watermark() {
+        let now = Utc.with_ymd_and_hms(2026, 2, 1, 0, 0, 0).unwrap();
+        let past = now - chrono::Duration::hours(1);
+        let future = now + chrono::Duration::hours(1);
+        let epoch = chrono::DateTime::<Utc>::from_timestamp(0, 0).unwrap();
+        // 非首次扫描且存量水位在未来: 回退到首次扫描语义
+        assert_eq!(effective_incremental_args(false, future, now), (true, epoch));
+        // 正常非未来水位保持严格增量
+        assert_eq!(effective_incremental_args(false, past, now), (false, past));
+        // 首次扫描原样保留
+        assert_eq!(effective_incremental_args(true, future, now), (true, future));
+    }
+
+    #[tokio::test]
+    async fn manga_legacy_future_watermark_refills_missing_old_chapters() {
+        let (dir, db) = setup_temp_db("manga-watermark-legacy-missing").await;
+        let now = Utc::now();
+        let source = setup_manga_source(&db, (now + chrono::Duration::days(1)).naive_utc()).await;
+        let source_enum = VideoSourceEnum::Manga(source.clone());
+        let last_real_scan = now - chrono::Duration::hours(2);
+        // 已有章节行, 但存量水位被推到未来
+        let existing_ep = sample_episode("4200", 1.0, last_real_scan, false);
+        create_videos(vec![manga_video_info(&existing_ep, "测试漫画", "")], &source_enum, &db)
+            .await
+            .unwrap();
+        // 缺失旧章节: 发布于上次真实扫描与 now 之间
+        let missing_pub = now - chrono::Duration::minutes(30);
+        let future_pub = now + chrono::Duration::hours(2);
+        let comic = MangaComic {
+            title: "测试漫画".to_string(),
+            author: "作者".to_string(),
+            intro: String::new(),
+            cover: String::new(),
+            is_finish: false,
+            episodes: vec![
+                existing_ep,
+                sample_episode("4201", 2.0, missing_pub, false),
+                sample_episode("4202", 3.0, future_pub, false),
+            ],
+        };
+
+        let (is_first, latest) = manga_first_scan_and_latest(&source, &db).await.unwrap();
+        assert!(!is_first, "existing rows mean non-first scan");
+        assert!(latest > now);
+        let (effective_first, effective_latest) = effective_incremental_args(is_first, latest, now);
+        let filter_ids = manga_incremental_filter_ids(source.id, &comic, effective_first, effective_latest, &db)
+            .await
+            .unwrap();
+        assert_eq!(
+            filter_ids,
+            HashSet::from(["4201".to_string(), "4202".to_string()]),
+            "missing old chapter and unseen future chapter selected, existing chapter excluded"
+        );
+
+        refresh_manga_video_stream(&source_enum, source.id, &comic, is_first, latest, &db)
+            .await
+            .unwrap();
+        let bvids: HashSet<String> = video::Entity::find()
+            .filter(video::Column::MangaId.eq(source.id))
+            .all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.bvid)
+            .collect();
+        assert_eq!(
+            bvids,
+            HashSet::from(["4200".to_string(), "4201".to_string(), "4202".to_string()])
+        );
+        let reloaded = manga::Entity::find_by_id(source.id).one(&db).await.unwrap().unwrap();
+        assert!(reloaded.latest_row_at.and_utc() <= Utc::now());
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn fill_manga_videos_skips_future_scheduled_chapters() {
+        let (dir, db) = setup_temp_db("fill-manga-future").await;
+        let now = Utc::now();
+        let source = setup_manga_source(&db, (now - chrono::Duration::days(1)).naive_utc()).await;
+        let source_enum = VideoSourceEnum::Manga(source.clone());
+        let epoch = chrono::DateTime::<Utc>::from_timestamp(0, 0).unwrap();
+        let past_ep = sample_episode("5001", 1.0, now - chrono::Duration::hours(1), false);
+        let future_ep = sample_episode("5002", 2.0, now + chrono::Duration::hours(1), false);
+        let unknown_ep = sample_episode("5003", 3.0, epoch, false);
+        create_videos(
+            vec![
+                manga_video_info(&past_ep, "测试漫画", ""),
+                manga_video_info(&future_ep, "测试漫画", ""),
+                manga_video_info(&unknown_ep, "测试漫画", ""),
+            ],
+            &source_enum,
+            &db,
+        )
+        .await
+        .unwrap();
+        let comic = MangaComic {
+            title: "测试漫画".to_string(),
+            author: "作者".to_string(),
+            intro: String::new(),
+            cover: String::new(),
+            is_finish: false,
+            episodes: vec![past_ep, future_ep.clone(), unknown_ep],
+        };
+
+        fill_manga_videos(&source_enum, &comic, &db).await.unwrap();
+        let past_row = video::Entity::find()
+            .filter(video::Column::Bvid.eq("5001"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(past_row.single_page, Some(false));
+        assert!(past_row.tags.is_some());
+        let unknown_row = video::Entity::find()
+            .filter(video::Column::Bvid.eq("5003"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unknown_row.single_page, Some(false));
+        let future_row = video::Entity::find()
+            .filter(video::Column::Bvid.eq("5002"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(future_row.single_page.is_none(), "future chapter must stay unfilled");
+        assert_eq!(future_row.download_status, 0);
+        assert!(future_row.tags.is_none());
+        let unfilled = filter_unfilled_videos(source_enum.filter_expr(), &db).await.unwrap();
+        assert_eq!(
+            unfilled.iter().map(|v| v.bvid.as_str()).collect::<HashSet<_>>(),
+            HashSet::from(["5002"])
+        );
+
+        // 章节发布后下一轮扫描可以正常填充
+        let mut comic2 = comic.clone();
+        for ep in &mut comic2.episodes {
+            if ep.ep_id == "5002" {
+                ep.pubtime = Utc::now() - chrono::Duration::seconds(1);
+            }
+        }
+        fill_manga_videos(&source_enum, &comic2, &db).await.unwrap();
+        let published_row = video::Entity::find()
+            .filter(video::Column::Bvid.eq("5002"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(published_row.single_page, Some(false));
+        assert!(published_row.tags.is_some());
+        let unfilled2 = filter_unfilled_videos(source_enum.filter_expr(), &db).await.unwrap();
+        assert!(unfilled2.is_empty());
 
         drop(db);
         let _ = tokio::fs::remove_dir_all(&dir).await;

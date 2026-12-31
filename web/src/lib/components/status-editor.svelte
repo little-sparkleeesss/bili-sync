@@ -207,14 +207,16 @@
 					<div class="bg-card rounded-lg border p-4">
 						<div class="space-y-3">
 							{#each taskNames as taskName, index (index)}
-								<StatusTaskCard
-									{taskName}
-									currentStatus={videoStatuses[index] ?? 0}
-									originalStatus={originalVideoStatuses[index] ?? 0}
-									onStatusChange={(newStatus) => handleVideoStatusChange(index, newStatus)}
-									onReset={() => resetVideoTask(index)}
-									disabled={loading || taskName === '-' || unfilledManga}
-								/>
+								{#if taskName !== '-'}
+									<StatusTaskCard
+										{taskName}
+										currentStatus={videoStatuses[index] ?? 0}
+										originalStatus={originalVideoStatuses[index] ?? 0}
+										onStatusChange={(newStatus) => handleVideoStatusChange(index, newStatus)}
+										onReset={() => resetVideoTask(index)}
+										disabled={loading || unfilledManga}
+									/>
+								{/if}
 							{/each}
 						</div>
 					</div>
@@ -232,15 +234,18 @@
 									</div>
 									<div class="space-y-3 p-4">
 										{#each pageTaskNames as taskName, index (index)}
-											<StatusTaskCard
-												{taskName}
-												currentStatus={(pageStatuses[page.id] || page.download_status)[index] ?? 0}
-												originalStatus={originalPageStatuses[page.id]?.[index] ?? 0}
-												onStatusChange={(newStatus) =>
-													handlePageStatusChange(page.id, index, newStatus)}
-												onReset={() => resetPageTask(page.id, index)}
-												disabled={loading || taskName === '-'}
-											/>
+											{#if taskName !== '-'}
+												<StatusTaskCard
+													{taskName}
+													currentStatus={(pageStatuses[page.id] || page.download_status)[index] ??
+														0}
+													originalStatus={originalPageStatuses[page.id]?.[index] ?? 0}
+													onStatusChange={(newStatus) =>
+														handlePageStatusChange(page.id, index, newStatus)}
+													onReset={() => resetPageTask(page.id, index)}
+													disabled={loading}
+												/>
+											{/if}
 										{/each}
 									</div>
 								</div>

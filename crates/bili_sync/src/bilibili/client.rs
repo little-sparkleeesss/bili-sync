@@ -1,11 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use leaky_bucket::RateLimiter;
 use parking_lot::Once;
 use reqwest::{Method, header};
-use tracing::warn;
 use ua_generator::ua;
 
 use crate::bilibili::Credential;
@@ -76,26 +75,33 @@ fn build_media_client(
     proxy: Option<&str>,
     no_proxy: Option<&str>,
     headers: header::HeaderMap,
-) -> reqwest::Result<reqwest::Client> {
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .default_headers(headers)
         .referer(false)
         .gzip(true)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(90));
-    let proxy_url =
-        proxy
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .and_then(|raw| match reqwest::Url::parse(raw) {
-                Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() => Some(url),
-                Ok(_) | Err(_) => {
-                    warn!("媒体客户端忽略无效或不支持的代理地址, 改用直连");
-                    None
-                }
-            });
+    // fail-closed: 代理配置畸形时直接报错, 避免媒体/封面流量静默回退直连而绕过代理.
+    // 错误信息不包含原始代理地址, 防止泄露其中的用户名/密码.
+    let proxy_url = match proxy.map(str::trim).filter(|value| !value.is_empty()) {
+        None => None,
+        Some(raw) => {
+            let url = reqwest::Url::parse(raw)
+                .map_err(|_| anyhow::anyhow!("媒体客户端代理地址无效或不支持(仅支持 http/https 代理)"))?;
+            if !matches!(url.scheme(), "http" | "https") {
+                bail!("媒体客户端代理地址协议不支持(仅支持 http/https 代理)");
+            }
+            if !url.has_host() {
+                bail!("媒体客户端代理地址缺少主机名");
+            }
+            Some(url)
+        }
+    };
     builder = match proxy_url {
         Some(proxy_url) => {
+            // reqwest 的 ClientBuilder::proxy() 已禁用自动读取系统代理, 无需再调用 no_proxy();
+            // 且 no_proxy() 会清空已有 proxies, 若放在 proxy() 之后会删除此处配置的 custom proxy.
             let no_proxy = no_proxy.map(str::to_string);
             builder.proxy(reqwest::Proxy::custom(move |url| {
                 if should_bypass_proxy(url.host_str().unwrap_or_default(), no_proxy.as_deref()) {
@@ -108,7 +114,7 @@ fn build_media_client(
         // 必须显式调用 no_proxy() 关闭 reqwest 自动读取环境代理的行为.
         None => builder.no_proxy(),
     };
-    builder.build()
+    builder.build().context("构建媒体下载客户端失败")
 }
 
 // 一个对 reqwest::Client 的简单封装，用于 Bilibili 请求
@@ -119,7 +125,7 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new() -> Self {
+    pub fn try_new() -> Result<Self> {
         ensure_crypto_provider();
         // 正常访问 api 所必须的 header，作为默认 header 添加到每个请求中
         let mut headers = header::HeaderMap::new();
@@ -138,14 +144,18 @@ impl Client {
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(10))
             .build()
-            .expect("failed to build reqwest client");
+            .context("构建 API 客户端失败")?;
         // 媒体下载（如漫画原图）可能较慢，使用更宽松的读取超时，避免正常下载被误判失败；
         // 代理配置与签名器对齐, 避免 ALL_PROXY=socks5:// 等环境变量导致下载失败.
         let media_proxy = effective_proxy_env();
         let media_no_proxy = effective_no_proxy_env();
         let media = build_media_client(media_proxy.as_deref(), media_no_proxy.as_deref(), headers)
-            .expect("failed to build reqwest media client");
-        Self { api, media }
+            .context("构建媒体下载客户端失败")?;
+        Ok(Self { api, media })
+    }
+
+    pub fn new() -> Self {
+        Self::try_new().expect("failed to initialize Bilibili HTTP client")
     }
 
     // a wrapper of reqwest::Client::request to add credential to the request
@@ -188,8 +198,8 @@ pub struct BiliClient {
 }
 
 impl BiliClient {
-    pub fn new() -> Self {
-        let client = Client::new();
+    pub fn try_new() -> Result<Self> {
+        let client = Client::try_new().context("初始化 Bilibili HTTP 客户端失败")?;
         let limiter = Limiter::Latest(
             VersionedCache::new(|config| {
                 Ok(config
@@ -205,9 +215,15 @@ impl BiliClient {
                             .build()
                     }))
             })
-            .expect("failed to create rate limiter"),
+            .context("failed to create rate limiter")?,
         );
-        Self { client, limiter }
+        Ok(Self { client, limiter })
+    }
+
+    /// 供测试等调用方使用；生产启动路径请使用 `try_new` 以便优雅报错.
+    #[allow(dead_code)]
+    pub fn new() -> Self {
+        Self::try_new().expect("failed to initialize BiliClient")
     }
 
     /// 获取当前 BiliClient 的快照，快照中的限流器固定不变
@@ -316,6 +332,7 @@ mod tests {
     fn media_client_builds_with_proxy_variants() {
         ensure_crypto_provider();
         assert!(build_media_client(None, None, header::HeaderMap::new()).is_ok());
+        assert!(build_media_client(Some("   "), None, header::HeaderMap::new()).is_ok());
         assert!(
             build_media_client(
                 Some("http://127.0.0.1:7890"),
@@ -324,7 +341,22 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(build_media_client(Some("socks5://127.0.0.1:1080"), None, header::HeaderMap::new()).is_ok());
-        assert!(build_media_client(Some("not a url"), None, header::HeaderMap::new()).is_ok());
+        assert!(build_media_client(Some("https://proxy.example:8443"), None, header::HeaderMap::new(),).is_ok());
+        // fail-closed: 畸形或不支持的代理必须报错, 不能静默回退直连
+        assert!(build_media_client(Some("socks5://127.0.0.1:1080"), None, header::HeaderMap::new()).is_err());
+        assert!(build_media_client(Some("not a url"), None, header::HeaderMap::new()).is_err());
+        assert!(build_media_client(Some("http://:8080"), None, header::HeaderMap::new()).is_err());
+        assert!(build_media_client(Some("http://"), None, header::HeaderMap::new()).is_err());
+    }
+
+    #[test]
+    fn media_client_proxy_error_does_not_leak_credentials() {
+        ensure_crypto_provider();
+        let err = build_media_client(Some("http://user:pass@bad host"), None, header::HeaderMap::new())
+            .expect_err("malformed proxy should fail");
+        let message = format!("{:#}", err);
+        assert!(!message.contains("user"), "error leaked username: {message}");
+        assert!(!message.contains("pass"), "error leaked password: {message}");
+        assert!(!message.contains("bad host"), "error leaked proxy host: {message}");
     }
 }

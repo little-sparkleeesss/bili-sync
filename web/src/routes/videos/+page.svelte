@@ -632,6 +632,7 @@
 	loading={updatingAll}
 	filterDescriptionParts={filterDescriptionParts || []}
 	scope={bulkScope}
+	contextKey={`${$page.url.search}|${bulkScope}`}
 	taskNames={bulkScope === 'manga'
 		? ['-', '-', '-', '-', '章节下载']
 		: ['视频封面', '视频信息', 'UP 主头像', 'UP 主信息', '分页下载']}
