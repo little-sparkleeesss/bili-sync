@@ -23,7 +23,8 @@ fn ensure_crypto_provider() {
 }
 
 /// 规范化单条 `no_proxy` 规则(与 `scripts/manga-signer.cjs` 的 `normalizeNoProxyPattern` 对齐):
-/// 去掉端口(裸 IPv6 未加方括号时按 JS 语义会被截断为空), 去掉 `*.` / `.` 前缀.
+/// 端口部分被丢弃, 仅保留主机/域用于匹配; 裸 IPv6 未加方括号时按 JS 语义会被截断为空.
+/// 同时去掉 `*.` / `.` 前缀.
 fn normalize_no_proxy_pattern(entry: &str) -> String {
     let mut pattern = entry.trim().to_ascii_lowercase();
     if pattern.is_empty() || pattern == "*" {
@@ -47,6 +48,8 @@ fn normalize_no_proxy_pattern(entry: &str) -> String {
 
 /// 判断目标主机是否命中 `no_proxy` 排除列表(与 sidecar `shouldBypassProxy` 语义一致):
 /// 支持 `*`, 精确主机名, 域后缀(含子域), `host:port`, `[IPv6]:port`, 逗号/空白分隔.
+/// 这是文档化的 host-only 语义: 条目中的端口会被忽略, 仅按主机/域匹配,
+/// 例如 `NO_PROXY=host:8080` 会对该主机的所有端口绕过代理.
 fn should_bypass_proxy(hostname: &str, no_proxy: Option<&str>) -> bool {
     let host = hostname.trim();
     let host = host.strip_prefix('[').unwrap_or(host);
@@ -127,6 +130,11 @@ pub struct Client {
 impl Client {
     pub fn try_new() -> Result<Self> {
         ensure_crypto_provider();
+        // 测试中修改代理环境变量的用例会持有该锁, 这里同样加锁避免并发测试读到半修改的环境.
+        #[cfg(test)]
+        let _proxy_env_test_lock = crate::bilibili::manga::PROXY_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         // 正常访问 api 所必须的 header，作为默认 header 添加到每个请求中
         let mut headers = header::HeaderMap::new();
         headers.insert(

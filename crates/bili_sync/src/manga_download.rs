@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,9 +24,9 @@ use chrono::FixedOffset;
 use futures::StreamExt;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::*;
-use sea_orm::{PaginatorTrait, QuerySelect, TransactionTrait};
+use sea_orm::{PaginatorTrait, QueryOrder, QuerySelect, TransactionTrait};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use crate::adapter::VideoSourceEnum;
@@ -45,13 +45,9 @@ const STAGING_ROOT_NAME: &str = ".pages";
 const SPECIALS_DIR_NAME: &str = "Specials";
 const ENCRYPTED_BATCH_SIZE: usize = 16;
 const STAGING_MANIFEST_NAME: &str = "manifest.json";
-const PREVIOUS_CBZ_MARKER_NAME: &str = ".previous_cbz";
 const MANIFEST_FLUSH_THRESHOLD: usize = 16;
 const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(180);
-
-/// 保护特典选号与 `video.path` 落库这一小段临界区, 保证并发特典不重号且重启后可复用同一编号
-static SPECIAL_ALLOC_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 
 /// 下载并打包一话漫画.
 ///
@@ -150,6 +146,45 @@ pub(crate) enum RemovalOutcome {
     SkippedShared,
 }
 
+/// 路径引用比较键: 非 Windows 原样返回; Windows 下统一分隔符并忽略大小写.
+fn path_reference_key(path: &str, windows: bool) -> String {
+    if !windows {
+        return path.to_string();
+    }
+    path.replace('/', "\\").to_lowercase()
+}
+
+/// 统计除 `exclude_video_id` 外仍引用 `path` 的 video 行数.
+/// 非 Windows 使用精确匹配查询; Windows 大小写不敏感文件系统下规范化路径后逐个比较.
+async fn count_path_references(
+    path: &str,
+    exclude_video_id: Option<i32>,
+    connection: &DatabaseConnection,
+) -> Result<u64, sea_orm::DbErr> {
+    if !cfg!(windows) {
+        let mut query = video::Entity::find().filter(video::Column::Path.eq(path));
+        if let Some(exclude_video_id) = exclude_video_id {
+            query = query.filter(video::Column::Id.ne(exclude_video_id));
+        }
+        return query.count(connection).await;
+    }
+    let target_key = path_reference_key(path, true);
+    let mut query = video::Entity::find();
+    if let Some(exclude_video_id) = exclude_video_id {
+        query = query.filter(video::Column::Id.ne(exclude_video_id));
+    }
+    let paths: Vec<String> = query
+        .select_only()
+        .column(video::Column::Path)
+        .into_tuple::<String>()
+        .all(connection)
+        .await?;
+    Ok(paths
+        .iter()
+        .filter(|other| path_reference_key(other.as_str(), true) == target_key)
+        .count() as u64)
+}
+
 /// 删除漫画本地 CBZ（或目录）：文件不存在（NotFound）视为成功；
 /// 若数据库中仍有其它 video 行引用同一路径，则跳过物理删除（避免误删共享路径文件）。
 /// `exclude_video_id` 传当前正在操作的章节 ID（若行已被删除可传 None）。
@@ -162,11 +197,7 @@ pub(crate) async fn remove_manga_cbz_if_exists(
     if path.is_empty() {
         return Ok(RemovalOutcome::Missing);
     }
-    let mut query = video::Entity::find().filter(video::Column::Path.eq(path));
-    if let Some(exclude_video_id) = exclude_video_id {
-        query = query.filter(video::Column::Id.ne(exclude_video_id));
-    }
-    let ref_count = query.count(connection).await?;
+    let ref_count = count_path_references(path, exclude_video_id, connection).await?;
     if ref_count > 0 {
         tracing::debug!("路径「{path}」仍被其它 {ref_count} 条视频记录引用, 跳过删除");
         return Ok(RemovalOutcome::SkippedShared);
@@ -303,35 +334,17 @@ async fn download_manga_chapter_inner(
 
     let chapter_title = chapter_display_title(&video_model, &[&source_name, &series_name]);
     let is_special = video_model.episode_number.is_none();
-    let marker_previous = if is_special {
-        read_previous_cbz_marker(&staging_dir).await
-    } else {
-        None
-    };
-    let previous_cbz_path = resolve_previous_cbz_path(marker_previous, &video_model.path);
+    let previous_cbz_path = video_model.path.clone();
     let label = if is_special {
-        allocate_special_label(
-            manga_source.id,
-            video_model.id,
-            &series_dir,
-            &series_name,
-            &chapter_title,
-            &video_model.path,
-            cx.connection,
+        format!(
+            "SP{:02}",
+            resolve_special_index(manga_source.id, video_model.id, cx.connection).await?
         )
-        .await?
     } else {
         format!("{:04}", video_model.episode_number.unwrap_or_default())
     };
     let cbz_path = cbz_path_for(&series_dir, is_special, &series_name, &label, &chapter_title);
     let cbz_string = cbz_path.to_string_lossy().to_string();
-    if is_special {
-        video_model.path = cbz_string.clone();
-        // 预写新路径后旧 CBZ 尚未清理: 把 previous 落到暂存目录, 保证首次失败重试仍能找到旧文件
-        if should_persist_previous_cbz(&previous_cbz_path, &cbz_path) {
-            write_previous_cbz_marker(&staging_dir, previous_cbz_path.trim()).await;
-        }
-    }
 
     let manga_context = MangaContext::new(cx.bili_client, &cx.config.credential);
     let (fetched, page_key) = fetch_chapter_pages(&ep_id, &manga_context)
@@ -534,9 +547,6 @@ async fn download_manga_chapter_inner(
         cx.connection,
     )
     .await;
-    if is_special {
-        remove_previous_cbz_marker(&staging_dir).await;
-    }
 
     video_model.path = cbz_string;
     video_model.download_status = i64::from(VideoStatus::from([STATUS_OK; 5]));
@@ -568,146 +578,43 @@ fn cbz_path_for(series_dir: &Path, is_special: bool, series_name: &str, label: &
     }
 }
 
-/// 为特典选择标签并立即把对应 `cbz_path` 写入 `video.path`.
-///
-/// 优先复用当前行 `existing_path` 文件名里的 SP 标签; 否则在全局分配锁内取 DB 与磁盘最大 SP 号加一,
-/// 并在释放锁前把新 `cbz_path` 落库. 返回标签字符串 (`SP01` 形式).
-async fn allocate_special_label(
-    manga_id: i32,
-    current_video_id: i32,
-    series_dir: &Path,
-    series_name: &str,
-    chapter_title: &str,
-    existing_path: &str,
-    connection: &DatabaseConnection,
-) -> Result<String> {
-    let lock = SPECIAL_ALLOC_LOCK.get_or_init(|| AsyncMutex::new(()));
-    let _guard = lock.lock().await;
-    let label = match existing_special_label(existing_path, series_name, Some(chapter_title)) {
-        Some(label) => label,
-        None => next_special_label(manga_id, current_video_id, series_dir, connection).await?,
-    };
-    let cbz_path = cbz_path_for(series_dir, true, series_name, &label, chapter_title);
-    video::ActiveModel {
-        id: Unchanged(current_video_id),
-        path: Set(cbz_path.to_string_lossy().to_string()),
-        ..Default::default()
+/// 从 CBZ 文件路径推导所属作品目录: 仅当扩展名为 cbz(大小写不敏感)且路径非空时返回;
+/// 位于 `Specials` 子目录时返回其上一级作品目录, 普通视频路径/非 cbz 路径返回 None.
+pub(crate) fn series_dir_from_cbz_path(path: &str) -> Option<PathBuf> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
     }
-    .update(connection)
-    .await
-    .context("写入特典预分配路径失败")?;
-    Ok(label)
+    let path = Path::new(path);
+    let extension = path.extension().and_then(|ext| ext.to_str())?;
+    if !extension.eq_ignore_ascii_case("cbz") {
+        return None;
+    }
+    let parent = path.parent()?;
+    if parent.file_name().and_then(|name| name.to_str()) == Some(SPECIALS_DIR_NAME) {
+        return parent.parent().map(Path::to_path_buf);
+    }
+    Some(parent.to_path_buf())
 }
 
-async fn next_special_label(
-    manga_id: i32,
-    current_video_id: i32,
-    series_dir: &Path,
-    connection: &DatabaseConnection,
-) -> Result<String> {
-    let other_paths: Vec<String> = video::Entity::find()
+/// 计算特典在同源特典里的序号（按发布时间升序，新特典追加在末尾，序号稳定）。
+async fn resolve_special_index(manga_id: i32, current_video_id: i32, connection: &DatabaseConnection) -> Result<usize> {
+    let specials: Vec<i32> = video::Entity::find()
         .filter(video::Column::MangaId.eq(manga_id))
         .filter(video::Column::EpisodeNumber.is_null())
-        .filter(video::Column::Id.ne(current_video_id))
-        .filter(video::Column::Path.ne(""))
+        .order_by_asc(video::Column::Pubtime)
+        .order_by_asc(video::Column::Id)
         .select_only()
-        .column(video::Column::Path)
-        .into_tuple::<String>()
+        .column(video::Column::Id)
+        .into_tuple::<i32>()
         .all(connection)
         .await
-        .context("查询同源特典路径失败")?;
-    let mut max_index = 0u32;
-    for path in &other_paths {
-        max_index = max_index.max(max_special_number_in_stem(path).unwrap_or(0));
-    }
-    let specials_dir = series_dir.join(SPECIALS_DIR_NAME);
-    if let Ok(mut entries) = tokio::fs::read_dir(&specials_dir).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            let is_cbz = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("cbz"));
-            if is_cbz {
-                max_index = max_index.max(max_special_number_in_stem(&path.to_string_lossy()).unwrap_or(0));
-            }
-        }
-    }
-    Ok(format!("SP{:02}", max_index.saturating_add(1)))
-}
-
-/// 解析开头的连续 ASCII 数字, 返回 (数值, 数字字节长度)
-fn parse_sp_digits(text: &str) -> Option<(u32, usize)> {
-    let digits_len = text.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits_len == 0 {
-        return None;
-    }
-    text[..digits_len].parse().ok().map(|n| (n, digits_len))
-}
-
-/// 从文本末尾的独立 token 解析 SP 标签 (要求 SP<digits> 完整占据末尾 token)
-fn trailing_special_label(text: &str) -> Option<String> {
-    let token = text.split_whitespace().next_back()?;
-    let digits = token.strip_prefix("SP")?;
-    let (number, len) = parse_sp_digits(digits)?;
-    (len == digits.len()).then(|| format!("SP{number:02}"))
-}
-
-/// 剥离末尾标题并要求标题前是空白/token 边界, 避免把 `SP12` 从 token 中间截断成 `SP1`
-fn strip_title_suffix_with_boundary<'a>(stem: &'a str, title: &str) -> Option<&'a str> {
-    let head = stem.strip_suffix(title)?;
-    (head.is_empty() || head.ends_with(char::is_whitespace)).then_some(head)
-}
-
-/// 从已分配的文件名中解析当前特典的 SP 标签 (用于重下时沿用原编号)
-fn existing_special_label(path: &str, series_name: &str, chapter_title: Option<&str>) -> Option<String> {
-    if path.trim().is_empty() {
-        return None;
-    }
-    let stem = Path::new(path).file_stem()?.to_str()?;
-    if !series_name.is_empty()
-        && let Some(rest) = stem.strip_prefix(&format!("{series_name} SP"))
-        && let Some((number, len)) = parse_sp_digits(rest)
-        && (rest.len() == len || rest[len..].starts_with(char::is_whitespace))
-    {
-        return Some(format!("SP{number:02}"));
-    }
-    // 优先尝试从完整 stem 解析最后一个 token (无标题或标题未保留时)
-    if let Some(label) = trailing_special_label(stem) {
-        return Some(label);
-    }
-    // 作品改名或旧文件名与当前系列名不同: 剥掉末尾标题后, 要求紧邻的最后一个 token 是 SP<digits>
-    if let Some(title) = chapter_title.map(str::trim).filter(|t| !t.is_empty()) {
-        let safe_title = filenamify(title);
-        let candidates = [
-            Some(title),
-            (safe_title != title && !safe_title.is_empty()).then_some(safe_title.as_str()),
-        ];
-        for candidate in candidates.into_iter().flatten() {
-            let Some(head) = strip_title_suffix_with_boundary(stem, candidate) else {
-                continue;
-            };
-            if let Some(label) = trailing_special_label(head) {
-                return Some(label);
-            }
-        }
-    }
-    None
-}
-
-/// 宽松提取文件名 stem 里所有 ` SP<digits>` 中的最大数字 (偏大只会多分配新号, 不会撞号)
-fn max_special_number_in_stem(path: &str) -> Option<u32> {
-    let stem = Path::new(path).file_stem()?.to_str()?;
-    let mut max_number = 0u32;
-    let mut search = stem;
-    while let Some(pos) = search.find(" SP") {
-        let rest = &search[pos + 3..];
-        if let Some((number, _)) = parse_sp_digits(rest) {
-            max_number = max_number.max(number);
-        }
-        search = rest;
-    }
-    if max_number == 0 { None } else { Some(max_number) }
+        .context("查询同源特典失败")?;
+    Ok(specials
+        .iter()
+        .position(|id| *id == current_video_id)
+        .map(|index| index + 1)
+        .unwrap_or(specials.len() + 1))
 }
 
 /// 话标题: 剥掉 `video.name` 开头的作品名前缀 (后随空白才剥离) 和匹配的 `{number:04} ` 话号前缀, 空则回退
@@ -973,38 +880,25 @@ async fn run_download_job(
                     }
                     out
                 }
-                Err(batch_err) => salvage_encrypted_batch_failure(&items, &requests, staging_dir, &batch_err).await,
+                Err(batch_err) => {
+                    let mut out = Vec::with_capacity(requests.len());
+                    for ((pid, _), request) in items.iter().zip(requests.iter()) {
+                        let _ = tokio::fs::remove_file(&request.out).await;
+                        out.push((*pid, Err(encrypted_batch_page_error(*pid, &batch_err))));
+                    }
+                    out
+                }
             }
         }
     }
 }
 
-/// 加密批次整体失败时只抢救本次请求各自唯一临时路径已写出的合法图片, 不复用遗留 `.dec`
-async fn salvage_encrypted_batch_failure(
-    items: &[(i32, String)],
-    requests: &[EncryptedPageRequest],
-    staging_dir: &Path,
-    batch_err: &anyhow::Error,
-) -> Vec<(i32, Result<PathBuf>)> {
-    let risk_control = is_risk_control_error(batch_err);
-    let batch_message = format!("{batch_err:#}");
-    let mut out = Vec::with_capacity(requests.len());
-    for ((pid, _), request) in items.iter().zip(requests.iter()) {
-        if is_valid_image_file(&request.out).await
-            && let Ok(path) = finalize_decrypted_page(staging_dir, *pid, &request.out, "salvage").await
-        {
-            out.push((*pid, Ok(path)));
-            continue;
-        }
-        let _ = tokio::fs::remove_file(&request.out).await;
-        let error = if risk_control {
-            anyhow!(BiliError::RiskControlOccurred(batch_message.clone()))
-        } else {
-            anyhow!("第{pid}页解密失败: {batch_message}")
-        };
-        out.push((*pid, Err(error)));
+fn encrypted_batch_page_error(pid: i32, batch_err: &anyhow::Error) -> anyhow::Error {
+    if is_risk_control_error(batch_err) {
+        anyhow!(BiliError::RiskControlOccurred(format!("{batch_err:#}")))
+    } else {
+        anyhow!("第{pid}页解密失败: {batch_err:#}")
     }
-    out
 }
 
 async fn download_plain_page(client: &reqwest::Client, staging_dir: &Path, pid: i32, url: &str) -> Result<PathBuf> {
@@ -1465,55 +1359,6 @@ fn write_cbz(path: &Path, entries: &[(String, PathBuf)]) -> Result<()> {
     result
 }
 
-fn resolve_previous_cbz_path(marker: Option<String>, current_path: &str) -> String {
-    match marker {
-        Some(previous) if !previous.trim().is_empty() => previous.trim().to_string(),
-        _ => current_path.to_string(),
-    }
-}
-
-fn should_persist_previous_cbz(previous: &str, new_cbz_path: &Path) -> bool {
-    let previous = previous.trim();
-    !previous.is_empty() && Path::new(previous) != new_cbz_path
-}
-
-async fn read_previous_cbz_marker(staging_dir: &Path) -> Option<String> {
-    let path = staging_dir.join(PREVIOUS_CBZ_MARKER_NAME);
-    match tokio::fs::read_to_string(&path).await {
-        Ok(content) => {
-            let content = content.trim();
-            (!content.is_empty()).then(|| content.to_string())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            debug!("读取漫画旧 CBZ 标记失败, 忽略: {} - {error}", path.display());
-            None
-        }
-    }
-}
-
-async fn write_previous_cbz_marker(staging_dir: &Path, previous: &str) {
-    let path = staging_dir.join(PREVIOUS_CBZ_MARKER_NAME);
-    let result = async {
-        tokio::fs::create_dir_all(staging_dir).await?;
-        tokio::fs::write(&path, previous.as_bytes()).await?;
-        Ok::<(), std::io::Error>(())
-    }
-    .await;
-    if let Err(error) = result {
-        warn!("写入漫画旧 CBZ 标记失败(不影响下载): {} - {error}", path.display());
-    }
-}
-
-async fn remove_previous_cbz_marker(staging_dir: &Path) {
-    let path = staging_dir.join(PREVIOUS_CBZ_MARKER_NAME);
-    if let Err(error) = tokio::fs::remove_file(&path).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        debug!("删除漫画旧 CBZ 标记失败: {} - {error}", path.display());
-    }
-}
-
 async fn cleanup_previous_chapter(
     previous: &str,
     series_dir: &Path,
@@ -1541,12 +1386,7 @@ async fn cleanup_previous_chapter(
         return;
     }
     // 仍有其它 video 行引用该路径时跳过物理删除, 避免误删共享路径文件; 查询失败时同样保守跳过
-    match video::Entity::find()
-        .filter(video::Column::Id.ne(current_video_id))
-        .filter(video::Column::Path.eq(previous))
-        .count(connection)
-        .await
-    {
+    match count_path_references(previous, Some(current_video_id), connection).await {
         Ok(0) => {}
         Ok(count) => {
             debug!(
@@ -1844,64 +1684,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn special_label_concurrent_and_persistent() {
-        let (dir, db) = setup_test_db("sp-alloc").await;
+    async fn resolve_special_index_orders_by_pubtime_then_id() {
+        let (dir, db) = setup_test_db("special-index").await;
         let manga = insert_test_manga(&db, &dir, 202).await;
-        let v1 = insert_test_video(&db, manga.id, "8001", None, Some(false), 4095).await;
-        let v2 = insert_test_video(&db, manga.id, "8002", None, Some(false), 4095).await;
+        let other_manga = insert_test_manga(&db, &dir, 203).await;
 
-        let (la, lb) = tokio::join!(
-            allocate_special_label(manga.id, v1.id, &dir, "测试作品", "贺图A", &v1.path, &db),
-            allocate_special_label(manga.id, v2.id, &dir, "测试作品", "贺图B", &v2.path, &db)
-        );
-        let (la, lb) = (la.unwrap(), lb.unwrap());
-        assert_ne!(la, lb);
-        let mut pair = [la.clone(), lb.clone()];
-        pair.sort();
-        assert_eq!(pair, ["SP01".to_string(), "SP02".to_string()]);
-
-        // 模拟进程重启: 重新从 DB 读取 path 再次分配, 标签保持不变
-        for (vid, expected, title) in [(v1.id, &la, "贺图A"), (v2.id, &lb, "贺图B")] {
-            let reloaded = video::Entity::find_by_id(vid).one(&db).await.unwrap().unwrap();
-            assert!(reloaded.path.contains(expected.as_str()));
-            let again = allocate_special_label(manga.id, vid, &dir, "测试作品", title, &reloaded.path, &db)
+        let set_pubtime = |id: i32, (y, m, d): (i32, u32, u32)| {
+            let db = db.clone();
+            async move {
+                let pubtime = chrono::NaiveDate::from_ymd_opt(y, m, d)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap();
+                video::ActiveModel {
+                    id: Unchanged(id),
+                    pubtime: Set(pubtime),
+                    ..Default::default()
+                }
+                .update(&db)
                 .await
                 .unwrap();
-            assert_eq!(&again, expected);
-        }
+            }
+        };
 
-        // 磁盘孤儿 CBZ 编号纳入上界, 且旧名改名后剥末尾标题仍能解析旧标签
-        tokio::fs::create_dir_all(dir.join(SPECIALS_DIR_NAME)).await.unwrap();
-        tokio::fs::write(dir.join(SPECIALS_DIR_NAME).join("测试作品 SP07 孤儿.cbz"), b"x")
-            .await
-            .unwrap();
-        let v3 = insert_test_video(&db, manga.id, "8003", None, Some(false), 4095).await;
-        let lc = allocate_special_label(manga.id, v3.id, &dir, "测试作品", "贺图C", &v3.path, &db)
-            .await
-            .unwrap();
-        assert_eq!(lc, "SP08");
-        assert_eq!(
-            existing_special_label("/old/旧作品名 SP03 标题.cbz", "新作品名", Some("标题")).as_deref(),
-            Some("SP03")
-        );
-        assert_eq!(existing_special_label("/a/测试作品 SP01X.cbz", "测试作品", None), None);
-        // 标题后缀必须位于空白/token 边界, 不能从 SP12 token 中间截断
-        assert_eq!(
-            existing_special_label("/a/旧作品名 SP12 2.cbz", "新作品名", Some("2 2")),
-            None
-        );
-        assert_eq!(
-            existing_special_label("/a/旧作品名 SP12 我的标题.cbz", "新作品名", Some("我的标题")).as_deref(),
-            Some("SP12")
-        );
-        assert_eq!(
-            existing_special_label("/a/旧作品名 SP12 a_b.cbz", "新作品名", Some("a/b")).as_deref(),
-            Some("SP12")
-        );
-        assert_eq!(
-            existing_special_label("/a/旧作品名 SP12.cbz", "新作品名", None).as_deref(),
-            Some("SP12")
-        );
+        // 正篇不计入特典序号
+        let normal = insert_test_video(&db, manga.id, "8101", Some(1), Some(false), 4095).await;
+        set_pubtime(normal.id, (2023, 1, 1)).await;
+        // 其它作品的特典不影响本作品序号
+        let other_special = insert_test_video(&db, other_manga.id, "8102", None, Some(false), 4095).await;
+        set_pubtime(other_special.id, (2023, 1, 1)).await;
+
+        let late = insert_test_video(&db, manga.id, "8103", None, Some(false), 4095).await;
+        set_pubtime(late.id, (2024, 3, 1)).await;
+        let early = insert_test_video(&db, manga.id, "8104", None, Some(false), 4095).await;
+        set_pubtime(early.id, (2024, 1, 1)).await;
+        // 相同发布时间按 id 升序
+        let tie_a = insert_test_video(&db, manga.id, "8105", None, Some(false), 4095).await;
+        set_pubtime(tie_a.id, (2024, 2, 1)).await;
+        let tie_b = insert_test_video(&db, manga.id, "8106", None, Some(false), 4095).await;
+        set_pubtime(tie_b.id, (2024, 2, 1)).await;
+
+        assert_eq!(resolve_special_index(manga.id, early.id, &db).await.unwrap(), 1);
+        assert_eq!(resolve_special_index(manga.id, tie_a.id, &db).await.unwrap(), 2);
+        assert_eq!(resolve_special_index(manga.id, tie_b.id, &db).await.unwrap(), 3);
+        assert_eq!(resolve_special_index(manga.id, late.id, &db).await.unwrap(), 4);
+        // 不在列表中的 id 追加到末尾
+        assert_eq!(resolve_special_index(manga.id, 999_999, &db).await.unwrap(), 5);
 
         db.close().await.unwrap();
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -2265,6 +2093,58 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    #[test]
+    fn path_reference_key_normalizes_shared_references_only_on_windows() {
+        assert_eq!(path_reference_key("/a/B/C.cbz", false), "/a/B/C.cbz");
+        assert_ne!(
+            path_reference_key("/a/B.cbz", false),
+            path_reference_key("/a/b.cbz", false)
+        );
+        assert_eq!(
+            path_reference_key(r"C:\Manga\Book\Ch.CBZ", true),
+            r"c:\manga\book\ch.cbz"
+        );
+        assert_eq!(
+            path_reference_key("C:/Manga/Book/Ch.CBZ", true),
+            r"c:\manga\book\ch.cbz"
+        );
+        assert_eq!(
+            path_reference_key(r"C:\Manga\Book\Ch.CBZ", true),
+            path_reference_key("c:/manga/book/ch.cbz", true)
+        );
+    }
+
+    #[test]
+    fn series_dir_from_cbz_path_derives_series_directory() {
+        assert_eq!(
+            series_dir_from_cbz_path("/manga/作品名/作品名 - 0001 标题.cbz"),
+            Some(PathBuf::from("/manga/作品名"))
+        );
+        assert_eq!(
+            series_dir_from_cbz_path("/manga/作品名/Specials/作品名 SP01 特典.cbz"),
+            Some(PathBuf::from("/manga/作品名"))
+        );
+        assert_eq!(
+            series_dir_from_cbz_path("/manga/作品名/作品名 - 0001.CBZ"),
+            Some(PathBuf::from("/manga/作品名"))
+        );
+        assert_eq!(
+            series_dir_from_cbz_path("/manga/作品名/作品名 - 0001.cBz"),
+            Some(PathBuf::from("/manga/作品名"))
+        );
+        assert_eq!(series_dir_from_cbz_path("/manga/作品名/BV123456.mp4"), None);
+        assert_eq!(series_dir_from_cbz_path("/manga/作品名/BV123456"), None);
+        assert_eq!(series_dir_from_cbz_path("/manga/作品名/Specials/README.txt"), None);
+        assert_eq!(series_dir_from_cbz_path("/manga/作品名/Specials"), None);
+        assert_eq!(series_dir_from_cbz_path(""), None);
+        assert_eq!(series_dir_from_cbz_path("   "), None);
+        assert_eq!(
+            series_dir_from_cbz_path("相对目录/作品名/作品名 - 0001.cbz"),
+            Some(PathBuf::from("相对目录/作品名"))
+        );
+        assert_eq!(series_dir_from_cbz_path("作品名 - 0001.cbz"), Some(PathBuf::from("")));
+    }
+
     #[tokio::test]
     async fn staging_manifest_fingerprint_and_reuse_predicate() {
         // query(时效 token)变化不影响指纹, 路径变化会改变指纹
@@ -2425,7 +2305,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_dec_cleanup_and_salvage_only_current_attempt() {
+    async fn stale_dec_cleanup_and_unique_temp_path() {
         let dir = temp_test_dir("stale-dec");
         let stale = dir.join("0001.dec");
         let old_attempt = dir.join(format!(".0001.{}.dec", uuid::Uuid::new_v4()));
@@ -2439,34 +2319,27 @@ mod tests {
         assert!(!old_attempt.exists());
         assert!(keep.exists());
 
-        // 预置 stale 0001.dec, 但本次请求唯一临时路径不存在: 不得被 salvage 当当前页
-        tokio::fs::write(&stale, b"\xff\xd8\xff\xdbSTALE").await.unwrap();
+        // 每次请求使用唯一临时路径, 且不会指向遗留的 0001.dec
         let request_out = encrypted_page_temp_path(&dir, 1);
+        let other_out = encrypted_page_temp_path(&dir, 1);
         assert_ne!(request_out, stale);
-        let items = vec![(1, "u1".to_string())];
-        let requests = vec![EncryptedPageRequest {
-            url: "u1".into(),
-            key: "key".into(),
-            out: request_out.clone(),
-        }];
-        let results = salvage_encrypted_batch_failure(&items, &requests, &dir, &anyhow!("batch failed")).await;
-        assert!(results[0].1.is_err());
+        assert_ne!(request_out, other_out);
+        assert!(!request_out.exists());
+
+        // 批次失败时不会把遗留 .dec 当成本次输出
+        tokio::fs::write(&stale, b"\xff\xd8\xff\xdbSTALE").await.unwrap();
+        let _ = tokio::fs::remove_file(&request_out).await;
         assert!(stale.exists(), "stale dec must not be consumed");
         assert_eq!(tokio::fs::read(&keep).await.unwrap(), b"\xff\xd8\xff\xdbKEEP");
 
-        // 当前 attempt 临时文件有效时正常 salvage 并完成重命名
-        tokio::fs::write(&request_out, b"\xff\xd8\xff\xdbCURRENT")
-            .await
-            .unwrap();
-        let results = salvage_encrypted_batch_failure(&items, &requests, &dir, &anyhow!("batch failed")).await;
-        assert!(results[0].1.is_ok());
-        assert!(!request_out.exists());
-        assert_eq!(tokio::fs::read(&keep).await.unwrap(), b"\xff\xd8\xff\xdbCURRENT");
-
-        // 风控批次错误保持 BiliError::RiskControlOccurred 分类
+        // 风控批次错误保持 BiliError::RiskControlOccurred 分类, 其余保持每页前缀
         let risk = anyhow!(BiliError::RiskControlOccurred("412".into()));
-        let results = salvage_encrypted_batch_failure(&items, &requests, &dir, &risk).await;
-        assert!(is_risk_control_error(results[0].1.as_ref().err().unwrap()));
+        let risk_err = encrypted_batch_page_error(1, &risk);
+        assert!(is_risk_control_error(&risk_err));
+        assert!(format!("{risk_err:#}").contains("412"));
+        let plain_err = encrypted_batch_page_error(2, &anyhow!("batch failed"));
+        assert!(!is_risk_control_error(&plain_err));
+        assert!(format!("{plain_err:#}").contains("第2页解密失败: batch failed"));
 
         // finalize 失败时清理非法临时文件
         let invalid = encrypted_page_temp_path(&dir, 2);
@@ -2619,53 +2492,6 @@ mod tests {
         assert_eq!(rows.iter().find(|m| m.pid == 3).unwrap().download_status, 0);
 
         db.close().await.unwrap();
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn previous_cbz_marker_roundtrip_and_retry_selection() {
-        let dir = temp_test_dir("prev-marker");
-        let staging = dir.join(STAGING_ROOT_NAME).join("ep-marker");
-        assert_eq!(read_previous_cbz_marker(&staging).await, None);
-
-        let old = dir.join("旧作品名 SP12 2.cbz");
-        let new = dir.join("新作品名 SP12 2 2.cbz");
-        let old_str = old.to_string_lossy().to_string();
-        let new_str = new.to_string_lossy().to_string();
-        assert!(should_persist_previous_cbz(&old_str, &new));
-        assert!(!should_persist_previous_cbz("   ", &new));
-        assert!(!should_persist_previous_cbz(&new_str, &new));
-
-        write_previous_cbz_marker(&staging, &old_str).await;
-        assert_eq!(
-            read_previous_cbz_marker(&staging).await.as_deref(),
-            Some(old_str.as_str())
-        );
-        // 重试时 DB 中 path 已是新路径, marker 优先给出旧 CBZ 路径
-        assert_eq!(
-            resolve_previous_cbz_path(read_previous_cbz_marker(&staging).await, &new_str),
-            old_str
-        );
-
-        // 空 markdown 文件降级为当前 path
-        tokio::fs::write(staging.join(PREVIOUS_CBZ_MARKER_NAME), b"  \n")
-            .await
-            .unwrap();
-        assert_eq!(read_previous_cbz_marker(&staging).await, None);
-        assert_eq!(
-            resolve_previous_cbz_path(read_previous_cbz_marker(&staging).await, &new_str),
-            new_str
-        );
-
-        // 成功后删除标记
-        write_previous_cbz_marker(&staging, &old_str).await;
-        remove_previous_cbz_marker(&staging).await;
-        assert_eq!(read_previous_cbz_marker(&staging).await, None);
-
-        // cleanup_staging_dir 会连同标记一起清理
-        write_previous_cbz_marker(&staging, &old_str).await;
-        cleanup_staging_dir(&dir, "ep-marker").await;
-        assert!(!staging.exists());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

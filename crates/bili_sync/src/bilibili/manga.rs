@@ -1,14 +1,17 @@
 //! 哔哩哔哩漫画(manga.bilibili.com)接口封装.
 //!
-//! 作品详情 / 单话页面清单 / 页面下载地址三个接口的请求体需要站点 wasm 生成的 `m2`,
-//! URL 需要 `ultra_sign`, 响应需要解密, 另外还必须携带站点构建产物里的
-//! `x-bili-data-sn` 常量.算法本身是 Go wasm, 且会随站点构建漂移, 因此这里复用
+//! 作品详情(ComicDetail) / 单话页面清单(GetImageIndex) / 页面下载地址(ImageToken) 三个接口
+//! 的 URL 均需要 `ultra_sign`, 响应均需要解密, 另外还必须携带站点构建产物里的
+//! `x-bili-data-sn` 常量; 其中详情与页面清单接口的请求体需要站点 wasm 生成的 `m2`,
+//! ImageToken 请求体则不发送 `m2`. 算法本身是 Go wasm, 且会随站点构建漂移, 因此这里复用
 //! 项目已有的"Node 子进程签名器"模式: 把 `scripts/manga-signer.cjs` 内嵌进二进制,
 //! 首次使用时释放到 `CONFIG_DIR/tools/manga/`, 再用 Node 现场运行站点 wasm.
 //!
-//! 签名器以常驻进程池(`node manga-signer.cjs serve`, stdin/stdout NDJSON 协议)运行,
-//! 进程内最多同时存活 `SIDECAR_CONCURRENCY` 个 worker.每次请求从池中独占借出一个 worker,
-//! 用毕归还; 发生 IO 错误, 超时, EOF 或协议损坏时 kill 该 worker 并换全新 worker 重试一次.
+//! 签名器按"每条命令启动一个独立 Node 子进程"方式运行(`node manga-signer.cjs <cmd>`):
+//! 业务参数与 `cookie`/`buvid3`/`proxy`/`no_proxy` 会话字段合并为单个 JSON, 通过 stdin 管道
+//! (`MANGA_ARGS_STDIN=1`)传给子进程(不进命令行或环境变量); 子进程环境按 allowlist 清理
+//! (禁止可注入的 Node/链接器变量), 每次命令带按规模计算的超时, 超时或取消时由
+//! `kill_on_drop` 回收; 失败信息经脱敏(去除 URL userinfo 与 query token)后再返回或记录.
 //!
 //! 漫画 URL 形如 <https://manga.bilibili.com/detail/mc25969>, 其中的 `25969` 即 `comic_id`.
 
@@ -16,17 +19,16 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
 use futures::Stream;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
-use tracing::{info, warn};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use tracing::{debug, info, warn};
 
 use super::{BiliClient, BiliError, Credential, VideoInfo};
 use crate::config::CONFIG_DIR;
@@ -40,8 +42,6 @@ const MANGA_SIGNER_JS: &str = include_str!("../../../../scripts/manga-signer.cjs
 const SIDECAR_TIMEOUT_SECS: u64 = 600;
 /// 批量抓图时单页的最坏耗时预算: 下载(默认总超时 60s) + wasm 串行解密(每页最多 60s).
 const SIDECAR_IMAGE_TIMEOUT_SECS: u64 = 60;
-/// 常驻 worker 池容量(同时运行的签名器子进程上限).
-const SIDECAR_CONCURRENCY: usize = 2;
 /// 允许继承给签名器子进程的宿主环境变量白名单.
 ///
 /// 只放 Node 运行时、TLS 证书与 sidecar 调优所需的变量;
@@ -69,19 +69,8 @@ const SIGNER_ENV_ALLOWLIST: &[&str] = &[
 /// 单个章节的页数上限, 用于防御远端 `image_count` 异常导致的超大分配与批量插库.
 pub const MAX_PAGES_PER_CHAPTER: u32 = 2000;
 
-static SIDECAR_SEMAPHORE: Semaphore = Semaphore::const_new(SIDECAR_CONCURRENCY);
-/// 空闲 worker 池: 使用同步互斥锁, 临界区只做 push/pop/len, 绝不跨 `.await` 持锁.
-static IDLE_WORKERS: OnceLock<std::sync::Mutex<Vec<Worker>>> = OnceLock::new();
-/// 尚未补扣的限流令牌欠账(挂在进程级计数上, 即使 worker 因异常销毁也不会丢失欠账).
-static PENDING_RATE_DEBT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// 多预付但实际未使用的限流令牌信用: 下次预付前抵扣, 避免用负债务表示.
-static PENDING_RATE_CREDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 签名器落盘互斥锁: 每次启动 sidecar 前校验文件与内嵌版本一致, 避免外部删除/损坏后永久失败.
 static MANGA_SIGNER_LOCK: Mutex<()> = Mutex::const_new(());
-
-fn idle_workers() -> &'static std::sync::Mutex<Vec<Worker>> {
-    IDLE_WORKERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
 
 /// 漫画签名器落盘目录(CONFIG_DIR/tools/manga/).
 fn manga_tools_dir() -> PathBuf {
@@ -216,158 +205,6 @@ fn cookie_header(credential: &Credential) -> String {
     parts.join("; ")
 }
 
-/// 独占式常驻 worker: 借出期间由单一调用方独占持有, 无需内部锁也不会死锁.
-///
-/// 若未被归还到 `IDLE_WORKERS` 就离开作用域(超时取消, panic 展开, IO 损坏等),
-/// Drop 会通过 `start_kill` 同步发出非阻塞 kill(配合 `kill_on_drop(true)` 兜底回收子进程).
-struct Worker {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-    /// 最近一次 NDJSON 交换是否已完整消费并校验响应.
-    ///
-    /// 初始为 true(尚未发出请求); 写请求行前置 false; 只有完整读到响应且校验 id/ok 后
-    /// (含 `ok:false` 业务失败)才置回 true. 若 future 在写出后/读响应中被取消, 该字段保持
-    /// false, `PoolGuard::drop` 会 kill 该 worker 而不是归还池, 避免下次调用读到旧响应.
-    exchange_complete: bool,
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
-
-impl Worker {
-    async fn spawn() -> Result<Self> {
-        let signer = ensure_manga_signer().await?;
-        let node = find_manga_node().ok_or_else(|| {
-            anyhow!(
-                "未找到 Node.js 运行时: 哔哩哔哩漫画接口的签名/解密依赖站点 wasm, 需要 Node.js 执行签名器. 请安装 Node.js, 或通过环境变量 BILI_SYNC_MANGA_NODE 指定 node 路径"
-            )
-        })?;
-        let mut cmd = Command::new(&node);
-        cmd.arg(&signer).arg("serve");
-        // 签名器会在沙箱中运行站点脚本, 清理继承环境, 尤其不能保留 NODE_OPTIONS(防止 preload 注入).
-        cmd.env_clear();
-        for key in SIGNER_ENV_ALLOWLIST {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
-            }
-        }
-        cmd.env("MANGA_CACHE", manga_cache_dir());
-        cmd.env("MANGA_QUIET", "1");
-        // stderr 必须为 null: 若用 piped 而无人消费, 常驻进程 stderr 缓冲写满后会阻塞挂死.
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, 避免后台常驻进程弹出黑框
-
-        let mut child = cmd.spawn().context("启动漫画签名器常驻进程失败")?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("无法获取漫画签名器 stdin"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("无法获取漫画签名器 stdout"))?;
-        Ok(Self {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout),
-            next_id: 1,
-            exchange_complete: true,
-        })
-    }
-}
-
-/// 可放入空闲池的 worker 抽象(便于单测使用假 worker 验证池上限与许可释放顺序).
-trait PoolItem {
-    fn is_alive(&mut self) -> bool;
-    /// 是否可安全复用(默认 true; 真实 Worker 要求最近一次交换已完整消费).
-    fn can_pool(&self) -> bool {
-        true
-    }
-    fn kill(&mut self);
-}
-
-impl PoolItem for Worker {
-    fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
-
-    fn can_pool(&self) -> bool {
-        self.exchange_complete
-    }
-
-    fn kill(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
-
-/// worker 池的 RAII guard: 同时持有 worker 与并发许可.
-///
-/// 所有退出路径(正常返回、`?` 提前返回、panic 展开、future 取消)都会在 `Drop::drop` 中
-/// 先把健康 worker 归还 `IDLE_WORKERS`, 随后字段 `_permit` 才 drop 释放许可, 消除"许可已释放
-/// 但 worker 尚未入池"导致新调用方重复新建进程的窗口.
-struct PoolGuard<'a, T: PoolItem> {
-    // 字段声明顺序很关键: Drop::drop 执行完后按声明顺序 drop 字段,
-    // worker 先于 _permit 释放, 保证未入池(死亡/池满)时也是先 kill 子进程再释放许可.
-    worker: Option<T>,
-    _permit: Option<SemaphorePermit<'a>>,
-    pool: &'a std::sync::Mutex<Vec<T>>,
-    capacity: usize,
-}
-
-impl<'a, T: PoolItem> PoolGuard<'a, T> {
-    fn new(worker: T, permit: SemaphorePermit<'a>, pool: &'a std::sync::Mutex<Vec<T>>, capacity: usize) -> Self {
-        Self {
-            worker: Some(worker),
-            _permit: Some(permit),
-            pool,
-            capacity,
-        }
-    }
-
-    fn worker_mut(&mut self) -> &mut T {
-        self.worker.as_mut().expect("pool guard always holds a worker")
-    }
-
-    /// 丢弃已损坏/超时的 worker: kill 后不归还池中, 许可仍由 guard 统一释放.
-    fn discard(&mut self) {
-        if let Some(mut worker) = self.worker.take() {
-            worker.kill();
-        }
-    }
-}
-
-impl<T: PoolItem> Drop for PoolGuard<'_, T> {
-    fn drop(&mut self) {
-        // 未入池(交换未完整消费, 已死亡或池满)时 worker 在 Drop::drop 结束前 kill/drop,
-        // 随后字段 _permit 才 drop 释放许可.
-        if let Some(mut worker) = self.worker.take() {
-            if worker.can_pool() && worker.is_alive() {
-                let mut idle = self.pool.lock().unwrap_or_else(|error| error.into_inner());
-                if idle.len() < self.capacity {
-                    idle.push(worker);
-                    return;
-                }
-            }
-            worker.kill();
-        }
-    }
-}
-
-/// 可重试一次的 worker 进程级错误(启动失败, IO 失败, 超时, EOF, 响应协议损坏等).
-#[derive(Debug, thiserror::Error)]
-#[error("漫画签名器进程异常: {0}")]
-struct WorkerIoError(String);
-
-fn worker_io_err(message: impl Into<String>) -> anyhow::Error {
-    anyhow!(WorkerIoError(message.into()))
-}
-
 /// 隐藏文本中 URL 的 userinfo(例如代理地址里的账号密码), 并去掉 query 参数中的 token.
 fn sanitize_error_text(text: &str) -> String {
     static CREDENTIAL_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -405,35 +242,29 @@ fn risk_control_anyhow(message: &str, context_desc: &str) -> anyhow::Error {
     anyhow!(BiliError::RiskControlOccurred(clean.clone())).context(format!("{context_desc}: {clean}"))
 }
 
-/// 组装一条 NDJSON 请求(凭据与代理只通过 stdin 管道传递, 不进命令行或环境变量).
-fn build_request_line(
-    id: u64,
-    command: &str,
+/// 组装 sidecar 的 stdin 输入(凭据与代理只通过 stdin 管道传递, 不进命令行或环境变量).
+///
+/// 业务参数必须为 JSON 对象(`Null` 视为空对象); 四个会话字段始终显式下发(空值为 `""`),
+/// 与签名器的 `applySessionArgs` 约定一致.
+fn build_sidecar_input(
     args: &Value,
     credential: &Credential,
     proxy: Option<&str>,
     no_proxy: Option<&str>,
 ) -> Result<String> {
-    let args = match args {
-        Value::Null => json!({}),
-        Value::Object(_) => args.clone(),
+    let mut object = match args {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(map) => map.clone(),
         _ => bail!("漫画签名器参数必须是 JSON 对象"),
     };
-    let mut envelope = serde_json::Map::new();
-    envelope.insert("id".to_string(), json!(id));
-    envelope.insert("cmd".to_string(), json!(command));
-    envelope.insert("args".to_string(), args);
-    let cookie = cookie_header(credential);
-    // 四个会话字段始终显式下发(空值为 ""): sidecar 只覆盖"存在且为 string"的字段,
-    // 省略会让常驻 worker 保留上一次请求的 cookie/buvid3/proxy/no_proxy.
-    envelope.insert("cookie".to_string(), Value::String(cookie));
-    envelope.insert("buvid3".to_string(), Value::String(credential.buvid3.clone()));
-    envelope.insert("proxy".to_string(), Value::String(proxy.unwrap_or("").to_string()));
-    envelope.insert(
+    object.insert("cookie".to_string(), Value::String(cookie_header(credential)));
+    object.insert("buvid3".to_string(), Value::String(credential.buvid3.clone()));
+    object.insert("proxy".to_string(), Value::String(proxy.unwrap_or("").to_string()));
+    object.insert(
         "no_proxy".to_string(),
         Value::String(no_proxy.unwrap_or("").to_string()),
     );
-    Ok(Value::Object(envelope).to_string())
+    Ok(Value::Object(object).to_string())
 }
 
 /// fetch-images 参数里的并发度, 与 sidecar 行为保持一致: 缺省 2, 向下取整后 clamp 到 1..=4.
@@ -477,293 +308,177 @@ fn sidecar_timeout(command: &str, args: &Value) -> Duration {
     Duration::from_secs(base.saturating_add(extra_seconds))
 }
 
-/// 预期会发出 Twirp 请求的命令: 派发前预付 1 个限流令牌.
+/// 从子进程 stdout 中取最后一个带 `ok` 字段的 JSON 对象(每行一个, 忽略其它日志行).
+fn parse_sidecar_response(stdout: &str) -> Option<Value> {
+    stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .find(|value| value.is_object() && value.get("ok").is_some())
+}
+
+/// 启动一个独立 Node 子进程执行单条签名器命令.
 ///
-/// `fetch-images` 稳态只下载/解密 CDN 图片(`api_calls=0`), 不预付; 未知命令同样不预付.
-fn prepaid_twirp_calls(command: &str) -> u64 {
-    match command {
-        "comic-detail" | "chapter-pages" => 1,
-        _ => 0,
-    }
-}
+/// `comic-detail` / `chapter-pages` 会发 Twirp 请求, 启动前等待一次限流令牌;
+/// `fetch-images` 只下载/解密 CDN 图片, 不等待. 不重试, `ok: false` 直接返回错误,
+/// 风控错误保留可 downcast 的 `BiliError::RiskControlOccurred`.
+async fn run_sidecar(command: &str, args: Value, context: &MangaContext<'_>) -> Result<Value> {
+    let signer = ensure_manga_signer().await?;
+    let node = find_manga_node().ok_or_else(|| {
+        anyhow!(
+            "未找到 Node.js 运行时: 哔哩哔哩漫画接口的签名/解密依赖站点 wasm, 需要 Node.js 执行签名器. 请安装 Node.js, 或通过环境变量 BILI_SYNC_MANGA_NODE 指定 node 路径"
+        )
+    })?;
 
-/// 命令失败(超时/IO/协议损坏等拿不到响应 `api_calls`)时的保守 Twirp 调用数估算.
-fn estimated_twirp_calls(command: &str) -> u64 {
-    match command {
-        // ComicDetail 单次请求.
-        "comic-detail" => 1,
-        // GetImageIndex + ImageToken 两次请求, 失败前可能已发出 1~2 次, 按 2 保守估算.
-        "chapter-pages" => 2,
-        // fetch-images 稳态为 0, 但首次 bootstrap / 资产刷新可能发出探测请求; 失败时按 1 估算.
-        "fetch-images" => 1,
-        // 其他/早拒命令按 1 次保守估算.
-        _ => 1,
-    }
-}
-
-/// 尝试消费一个之前多等的限流信用; 有信用返回 true(本次无需再等待预付令牌).
-fn consume_rate_credit() -> bool {
-    let mut current = PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::Acquire);
-    loop {
-        if current == 0 {
-            return false;
-        }
-        match PENDING_RATE_CREDIT.compare_exchange_weak(
-            current,
-            current - 1,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(actual) => current = actual,
-        }
-    }
-}
-
-/// 记录一次命令实际(或保守估算)的 Twirp 调用数, 扣除本次预留/预付的令牌:
-/// - 调用数多于预付: 差额记入 `PENDING_RATE_DEBT`, 由后续派发补等;
-/// - 调用数少于预付: 差额退回 `PENDING_RATE_CREDIT`, 下次预付时抵扣(不产生负债务).
-fn record_rate_usage(actual_calls: u64, reserved_prepaid: u64) {
-    if actual_calls > reserved_prepaid {
-        PENDING_RATE_DEBT.fetch_add(actual_calls - reserved_prepaid, std::sync::atomic::Ordering::AcqRel);
-    } else if actual_calls < reserved_prepaid {
-        PENDING_RATE_CREDIT.fetch_add(reserved_prepaid - actual_calls, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-/// 等待限流令牌的 RAII guard: 保存尚未真正等待的令牌数.
-///
-/// 若 future 在 `wait_rate_limit().await` 中被取消/展开, Drop 会把剩余量加回
-/// `PENDING_RATE_DEBT`, 避免 `swap(0)` 取出的欠账丢失; 正常等待完必须 `disarm`.
-struct RateWaitGuard {
-    remaining: u64,
-}
-
-impl RateWaitGuard {
-    fn new(remaining: u64) -> Self {
-        Self { remaining }
-    }
-
-    /// 完成一次等待后扣减剩余量(在 `.await` 返回之后调用, 取消时不会误扣).
-    fn mark_waited(&mut self) {
-        self.remaining = self.remaining.saturating_sub(1);
-    }
-
-    fn disarm(&mut self) {
-        self.remaining = 0;
-    }
-}
-
-impl Drop for RateWaitGuard {
-    fn drop(&mut self) {
-        if self.remaining > 0 {
-            PENDING_RATE_DEBT.fetch_add(self.remaining, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-}
-
-/// 在单个 worker 上执行一次 NDJSON 请求.
-///
-async fn execute_on_worker(
-    worker: &mut Worker,
-    command: &str,
-    args: &Value,
-    context: &MangaContext<'_>,
-) -> Result<Value> {
-    // 只对预期发 Twirp 请求的命令预付 1 个令牌; 可用之前多等的信用抵扣.
-    let reserved_prepaid = prepaid_twirp_calls(command);
-    let credit_applied = reserved_prepaid > 0 && consume_rate_credit();
-    let prepaid_now = if credit_applied { 0 } else { reserved_prepaid };
-    // 原子取走上次响应欠下的限流令牌, 与本次预付合并等待.
-    let debt = PENDING_RATE_DEBT.swap(0, std::sync::atomic::Ordering::AcqRel);
-    let wait_count = debt.saturating_add(prepaid_now);
-    let mut wait_guard = RateWaitGuard::new(wait_count);
-    for _ in 0..wait_count {
-        context.bili_client.wait_rate_limit().await;
-        wait_guard.mark_waited();
-    }
-    wait_guard.disarm();
-
-    let id = worker.next_id;
-    worker.next_id = worker.next_id.wrapping_add(1).max(1);
     let proxy = effective_proxy_env();
     let no_proxy = effective_no_proxy_env();
-    let mut line = match build_request_line(
-        id,
-        command,
-        args,
-        context.credential,
-        proxy.as_deref(),
-        no_proxy.as_deref(),
-    ) {
-        Ok(line) => line,
-        Err(error) => {
-            // 请求尚未发出, 退还本次预留的预付令牌.
-            record_rate_usage(0, reserved_prepaid);
-            return Err(anyhow!("{error:#}"));
-        }
-    };
-    line.push('\n');
+    let mut input = build_sidecar_input(&args, context.credential, proxy.as_deref(), no_proxy.as_deref())?;
+    input.push('\n');
 
-    let timeout = sidecar_timeout(command, args);
-    // 从这里开始写出请求并等待响应, 直到完整校验响应前任务都可能被取消;
-    // 标记交换未完成, 使 PoolGuard::drop 丢弃(不归还)该 worker.
-    worker.exchange_complete = false;
+    if matches!(command, "comic-detail" | "chapter-pages") {
+        context.bili_client.wait_rate_limit().await;
+    }
+
+    let mut cmd = Command::new(&node);
+    cmd.arg(&signer).arg(command);
+    // 签名器会在沙箱中运行站点脚本, 清理继承环境, 尤其不能保留 NODE_OPTIONS(防止 preload 注入).
+    cmd.env_clear();
+    for key in SIGNER_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("MANGA_ARGS_STDIN", "1");
+    cmd.env("MANGA_CACHE", manga_cache_dir());
+    cmd.env("MANGA_QUIET", "1");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, 避免后台进程弹出黑框
+
+    let timeout = sidecar_timeout(command, &args);
+    let mut child = cmd.spawn().with_context(|| format!("启动漫画签名器失败({command})"))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("无法获取漫画签名器 stdin"))?;
+
+    // 先写入 stdin 并关闭, 再等待子进程输出; 超时或取消时 future 被 drop,
+    // 子进程由 `kill_on_drop(true)` 回收.
     let exchange = async {
-        worker.stdin.write_all(line.as_bytes()).await?;
-        worker.stdin.flush().await?;
-        let mut response_line = String::new();
-        let read = worker.stdout.read_line(&mut response_line).await?;
-        if read == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "签名器 stdout 提前关闭(EOF)",
-            ));
-        }
-        Ok::<String, std::io::Error>(response_line)
+        stdin
+            .write_all(input.as_bytes())
+            .await
+            .with_context(|| format!("写入漫画签名器 stdin 失败({command})"))?;
+        stdin
+            .flush()
+            .await
+            .with_context(|| format!("刷新漫画签名器 stdin 失败({command})"))?;
+        drop(stdin);
+        child
+            .wait_with_output()
+            .await
+            .with_context(|| format!("等待漫画签名器退出失败({command})"))
     };
-    let response_line = match tokio::time::timeout(timeout, exchange).await {
-        Ok(Ok(response_line)) => response_line,
-        Ok(Err(error)) => {
-            record_rate_usage(estimated_twirp_calls(command), reserved_prepaid);
-            return Err(worker_io_err(format!("命令 {command} 管道通信失败: {error}")));
-        }
-        Err(_) => {
-            record_rate_usage(estimated_twirp_calls(command), reserved_prepaid);
-            return Err(worker_io_err(format!(
-                "命令 {command} 执行超时({}s)",
-                timeout.as_secs()
-            )));
+    let output = match tokio::time::timeout(timeout, exchange).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return Err(error),
+        Err(_) => bail!("漫画签名器执行 {command} 超时({}s)", timeout.as_secs()),
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let response = match parse_sidecar_response(&stdout) {
+        Some(response) => response,
+        None => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let code = output
+                .status
+                .code()
+                .map_or_else(|| "信号终止".to_string(), |code| code.to_string());
+            let mut details = vec![format!("退出码 {code}")];
+            let stderr_clean = sanitize_error_text(&stderr);
+            if !stderr_clean.is_empty() {
+                details.push(format!("stderr: {stderr_clean}"));
+            }
+            let stdout_clean = sanitize_error_text(&stdout);
+            if !stdout_clean.is_empty() {
+                details.push(format!("stdout: {stdout_clean}"));
+            }
+            bail!("漫画签名器执行 {command} 未返回有效结果({})", details.join("; "));
         }
     };
 
-    let resp: Value = match serde_json::from_str(response_line.trim()) {
-        Ok(resp) => resp,
-        Err(error) => {
-            record_rate_usage(estimated_twirp_calls(command), reserved_prepaid);
-            return Err(worker_io_err(format!("签名器输出不是合法 JSON: {error}")));
-        }
-    };
-    let resp_id = resp.get("id").and_then(Value::as_u64);
-    if resp_id != Some(id) {
-        record_rate_usage(estimated_twirp_calls(command), reserved_prepaid);
-        return Err(worker_io_err(format!(
-            "签名器响应 id 不匹配(期望 {id}, 实际 {})",
-            resp_id.map_or_else(|| "非整数".to_string(), |v| v.to_string())
-        )));
-    }
-    if !resp.get("ok").is_some_and(Value::is_boolean) {
-        record_rate_usage(estimated_twirp_calls(command), reserved_prepaid);
-        return Err(worker_io_err("签名器响应缺少布尔型 ok 字段"));
-    }
-    // 已完整读取并校验本次响应(id 与 ok 均合法): 即使 ok:false 业务失败,
-    // NDJSON 交换也已完整, worker 可安全复用.
-    worker.exchange_complete = true;
-
-    // 即便本次业务失败, 已发出的 API 请求数仍要记账到下次派发前补扣.
-    let api_calls = resp.get("api_calls").and_then(Value::as_u64).unwrap_or(1);
-    record_rate_usage(api_calls, reserved_prepaid);
-
-    if resp["ok"].as_bool() != Some(true) {
-        let message = resp.get("error").and_then(Value::as_str).unwrap_or("未知错误");
+    if response["ok"].as_bool() != Some(true) {
+        let message = response.get("error").and_then(Value::as_str).unwrap_or("未知错误");
         if classify_risk_control_error(message).is_some() {
             return Err(risk_control_anyhow(message, "漫画签名器触发风控"));
         }
         bail!("漫画签名器执行 {command} 失败: {}", sanitize_error_text(message));
     }
 
-    Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    if !output.status.success() {
+        debug!(
+            command,
+            code = ?output.status.code(),
+            "漫画签名器返回 ok:true 但退出码非 0"
+        );
+    }
+    let api_calls = response.get("api_calls").and_then(|value| value.as_u64());
+    debug!(command, api_calls = ?api_calls, "漫画签名器执行完成");
+
+    Ok(response.get("result").cloned().unwrap_or(Value::Null))
 }
 
-/// 通过常驻 worker 池执行签名器命令.
+/// 传给签名器的代理地址候选顺序(高优先级在前):
+/// `MANGA_PROXY`, `HTTPS_PROXY`/`https_proxy`, `ALL_PROXY`/`all_proxy`, `HTTP_PROXY`/`http_proxy`.
+const PROXY_ENV_KEYS: &[&str] = &[
+    "MANGA_PROXY",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
+
+/// 串行化测试中对代理环境变量的修改(测试构建中的 `Client::try_new` 也会获取该锁).
+#[cfg(test)]
+pub(crate) static PROXY_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 确定传给签名器的代理地址: 按 `PROXY_ENV_KEYS` 顺序取第一个非 SOCKS 的非空配置.
 ///
-/// 只有进程级 IO / 超时 / 协议错误(`WorkerIoError`)会换全新 worker 重试一次;
-/// `ok: false` 的业务错误与风控错误直接返回, 不重试.
-async fn run_sidecar(command: &str, args: Value, context: &MangaContext<'_>) -> Result<Value> {
-    let mut last_io_error: Option<anyhow::Error> = None;
-    for attempt in 0..2 {
-        match run_sidecar_once(command, &args, context).await {
-            Ok(value) => return Ok(value),
-            Err(error) => {
-                if error.downcast_ref::<WorkerIoError>().is_none() {
-                    return Err(error);
-                }
-                warn!(
-                    "漫画签名器调用异常(第 {} 次), 准备{}: {error:#}",
-                    attempt + 1,
-                    if attempt == 0 {
-                        "更换新进程重试"
-                    } else {
-                        "放弃"
-                    }
-                );
-                last_io_error = Some(error);
-            }
-        }
-    }
-    Err(last_io_error.unwrap_or_else(|| worker_io_err("签名器重试耗尽")))
-}
-
-async fn run_sidecar_once(command: &str, args: &Value, context: &MangaContext<'_>) -> Result<Value> {
-    // 先拿并发许可再取 worker 和扣限流令牌, 避免排队任务提前占着令牌.
-    let permit = SIDECAR_SEMAPHORE
-        .acquire()
-        .await
-        .map_err(|_| anyhow!("漫画签名器并发控制已关闭"))?;
-    let mut worker = {
-        let mut idle = idle_workers().lock().unwrap_or_else(|error| error.into_inner());
-        idle.pop()
-    };
-    if worker.as_mut().is_some_and(|w| !w.is_alive() || !w.can_pool()) {
-        worker = None;
-    }
-    let worker = match worker {
-        Some(worker) => worker,
-        None => Worker::spawn()
-            .await
-            .map_err(|error| worker_io_err(format!("启动签名器失败: {error:#}")))?,
-    };
-
-    // RAII guard 保证任何退出路径(正常返回, 提前返回, panic 展开, future 取消)都先归还 worker 再释放 permit.
-    let mut guard = PoolGuard::new(worker, permit, idle_workers(), SIDECAR_CONCURRENCY);
-    match execute_on_worker(guard.worker_mut(), command, args, context).await {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            if error.downcast_ref::<WorkerIoError>().is_some() {
-                // 进程级异常(超时/IO/EOF/协议损坏): kill 且不推回池, 由 run_sidecar 换新 worker 重试一次.
-                guard.discard();
-            }
-            Err(error)
-        }
-    }
-}
-
-/// 确定传给签名器的代理地址: 优先 `MANGA_PROXY`, 未设置时复用常见的 HTTP(S)/ALL 代理环境变量.
-///
-/// 签名器的 `proxyAgent` 只支持 HTTP CONNECT(http/https); 当 `ALL_PROXY` 指向 SOCKS 代理
-/// (例如 `ALL_PROXY=socks5://...`)时跳过该值继续找 HTTP(S) 代理, 避免泄露直连或报错.
+/// 签名器的 `proxyAgent` 只支持 HTTP CONNECT(http/https); 当 `ALL_PROXY` 等指向 SOCKS 代理
+/// (例如 `ALL_PROXY=socks5://...`)时跳过该值继续找下一个, 避免误用不支持的 socks.
+/// 显式设置且非空的非 SOCKS 值(包括 `http://` 缺少主机、`ftp://` 等畸形/不支持配置)不会被
+/// 静默丢弃或回退直连, 而是保留并交给媒体客户端与签名器 fail-closed 报错.
 pub(crate) fn effective_proxy_env() -> Option<String> {
-    [
-        "MANGA_PROXY",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-    ]
-    .into_iter()
-    .filter_map(|key| std::env::var(key).ok())
-    .map(|value| normalize_proxy_candidate(&value))
-    .find(|value| !value.is_empty())
+    PROXY_ENV_KEYS
+        .iter()
+        .copied()
+        .filter_map(|key| std::env::var(key).ok())
+        .find_map(|value| normalize_proxy_candidate(&value))
 }
 
-fn normalize_proxy_candidate(raw: &str) -> String {
+/// 规范化单个代理候选值:
+/// - 空白或 SOCKS scheme(不支持)返回 `None`, 由调用方继续尝试下一个环境变量;
+/// - 其余非空值(含显式设置但畸形/不支持的配置)保留并补全裸 `host:port` 为 `http://...`,
+///   让媒体客户端构建或签名器请求 fail-closed 报错.
+fn normalize_proxy_candidate(raw: &str) -> Option<String> {
     let value = raw.trim();
-    if value.is_empty() || !is_http_proxy_url(value) {
-        return String::new();
+    if value.is_empty() || is_socks_proxy_url(value) {
+        return None;
     }
-    normalize_http_proxy_url(value)
+    Some(normalize_http_proxy_url(value))
+}
+
+/// 判断代理值是否为 SOCKS scheme(当前 HTTP CONNECT 代理链路不支持, 需要跳过).
+fn is_socks_proxy_url(value: &str) -> bool {
+    match value.split_once("://") {
+        Some((scheme, _)) => matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "socks" | "socks4" | "socks4a" | "socks5" | "socks5h"
+        ),
+        None => false,
+    }
 }
 
 /// 把未写 scheme 的 `host:port` 补成 `http://host:port`:
@@ -773,16 +488,6 @@ fn normalize_http_proxy_url(value: &str) -> String {
         value.to_string()
     } else {
         format!("http://{value}")
-    }
-}
-
-fn is_http_proxy_url(value: &str) -> bool {
-    match value.split_once("://") {
-        Some((scheme, rest)) => {
-            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) && !rest.trim().is_empty()
-        }
-        // 未写 scheme 的 `host:port` 视为 HTTP 代理(与 curl / reqwest 行为一致), 由 normalize_http_proxy_url 补全
-        None => true,
     }
 }
 
@@ -1244,7 +949,7 @@ pub struct EncryptedPageRequest {
     pub out: PathBuf,
 }
 
-/// 批量抓取一话的"加密原图", 交给常驻 sidecar 用站点 wasm 解密后写到各自的 `out`.
+/// 批量抓取一话的"加密原图", 交给 sidecar 子进程用站点 wasm 解密后写到各自的 `out`.
 ///
 /// 返回与 `requests` 等长的逐页结果, 单页失败不会影响其它页; 命中风控的页在对应 `Err`
 /// 里携带 `BiliError::RiskControlOccurred`.
@@ -1763,23 +1468,101 @@ mod tests {
 
     #[test]
     fn proxy_scheme_filter_and_normalization() {
-        assert!(is_http_proxy_url("http://127.0.0.1:7890"));
-        assert!(is_http_proxy_url("HTTPS://127.0.0.1:7890"));
-        assert!(is_http_proxy_url("127.0.0.1:7890"));
-        assert_eq!(normalize_proxy_candidate(" 127.0.0.1:7890 "), "http://127.0.0.1:7890");
+        assert!(is_socks_proxy_url("socks5://127.0.0.1:1080"));
+        assert!(is_socks_proxy_url("SOCKS5H://127.0.0.1:1080"));
+        assert!(is_socks_proxy_url("socks4://127.0.0.1:1080"));
+        assert!(!is_socks_proxy_url("http://127.0.0.1:7890"));
+        assert!(!is_socks_proxy_url("127.0.0.1:7890"));
+
         assert_eq!(
-            normalize_proxy_candidate("user:pass@proxy.local:8080"),
-            "http://user:pass@proxy.local:8080"
+            normalize_proxy_candidate(" 127.0.0.1:7890 ").as_deref(),
+            Some("http://127.0.0.1:7890")
         );
         assert_eq!(
-            normalize_proxy_candidate("https://proxy.local:8443"),
-            "https://proxy.local:8443"
+            normalize_proxy_candidate("user:pass@proxy.local:8080").as_deref(),
+            Some("http://user:pass@proxy.local:8080")
         );
-        assert_eq!(normalize_proxy_candidate("socks5://127.0.0.1:1080"), "");
-        assert_eq!(normalize_proxy_candidate("socks5h://127.0.0.1:1080"), "");
-        assert_eq!(normalize_proxy_candidate("ftp://127.0.0.1:21"), "");
-        assert_eq!(normalize_proxy_candidate("http://"), "");
-        assert_eq!(normalize_proxy_candidate("   "), "");
+        assert_eq!(
+            normalize_proxy_candidate("https://proxy.local:8443").as_deref(),
+            Some("https://proxy.local:8443")
+        );
+        // SOCKS 代理不支持: 返回 None 以跳过并继续尝试下一个候选
+        assert_eq!(normalize_proxy_candidate("socks5://127.0.0.1:1080"), None);
+        assert_eq!(normalize_proxy_candidate("socks5h://127.0.0.1:1080"), None);
+        // 显式设置但畸形/不支持的值保留, 交给客户端/签名器 fail-closed 报错而非静默直连
+        assert_eq!(
+            normalize_proxy_candidate("ftp://127.0.0.1:21").as_deref(),
+            Some("ftp://127.0.0.1:21")
+        );
+        assert_eq!(normalize_proxy_candidate("http://").as_deref(), Some("http://"));
+        assert_eq!(
+            normalize_proxy_candidate("http://:8080").as_deref(),
+            Some("http://:8080")
+        );
+        assert_eq!(normalize_proxy_candidate("   "), None);
+        assert_eq!(normalize_proxy_candidate(""), None);
+    }
+
+    struct ProxyEnvGuard {
+        key: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl ProxyEnvGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let original = std::env::var_os(key);
+            // SAFETY: 所有修改代理环境变量的测试都在 PROXY_ENV_TEST_LOCK 保护下串行执行,
+            // 且测试构建中的 Client::try_new 也会获取同一把锁后才读取环境变量.
+            match value {
+                Some(value) => unsafe { std::env::set_var(key, value) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+            Self { key, original }
+        }
+    }
+
+    impl Drop for ProxyEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: 同 ProxyEnvGuard::set, 恢复原值同样在持锁期间执行.
+            match &self.original {
+                Some(value) => unsafe { std::env::set_var(self.key, value) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+
+    #[test]
+    fn effective_proxy_env_priority_socks_skip_and_fail_closed() {
+        let _lock = PROXY_ENV_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _restore: Vec<_> = PROXY_ENV_KEYS
+            .iter()
+            .copied()
+            .map(|key| ProxyEnvGuard::set(key, None))
+            .collect();
+        assert_eq!(effective_proxy_env(), None);
+
+        // socks 代理跳过, 继续找下一个非 socks 配置
+        let _manga = ProxyEnvGuard::set("MANGA_PROXY", Some("socks5://127.0.0.1:1080"));
+        let _https = ProxyEnvGuard::set("HTTPS_PROXY", Some("http://127.0.0.1:7890"));
+        assert_eq!(effective_proxy_env().as_deref(), Some("http://127.0.0.1:7890"));
+
+        // 显式设置但畸形/不支持的 HTTP(S) 值保留, 交给客户端 fail-closed 报错
+        let _invalid = ProxyEnvGuard::set("MANGA_PROXY", Some(" http:// "));
+        assert_eq!(effective_proxy_env().as_deref(), Some("http://"));
+
+        // 空白值视为未设置, 继续回退到 HTTPS_PROXY
+        let _blank = ProxyEnvGuard::set("MANGA_PROXY", Some("   "));
+        assert_eq!(effective_proxy_env().as_deref(), Some("http://127.0.0.1:7890"));
+
+        // ALL_PROXY 为 socks 时跳过, 回退到 HTTP_PROXY 并规范化裸 host:port
+        drop(_https);
+        let _all = ProxyEnvGuard::set("ALL_PROXY", Some("socks5h://127.0.0.1:1080"));
+        let _http = ProxyEnvGuard::set("HTTP_PROXY", Some("127.0.0.1:7890"));
+        assert_eq!(effective_proxy_env().as_deref(), Some("http://127.0.0.1:7890"));
+
+        // 不支持协议不被静默丢弃, 原样保留
+        let _ftp = ProxyEnvGuard::set("MANGA_PROXY", Some("ftp://127.0.0.1:21"));
+        assert_eq!(effective_proxy_env().as_deref(), Some("ftp://127.0.0.1:21"));
     }
 
     #[test]
@@ -1795,7 +1578,7 @@ mod tests {
     }
 
     #[test]
-    fn ndjson_request_envelope_keeps_credentials_out_of_errors() {
+    fn sidecar_input_merges_args_and_explicit_session_fields() {
         let credential = Credential {
             sessdata: "sess-value".to_string(),
             bili_jct: "csrf-value".to_string(),
@@ -1803,9 +1586,7 @@ mod tests {
             dedeuserid: "12345".to_string(),
             ac_time_value: String::new(),
         };
-        let line = build_request_line(
-            7,
-            "chapter-pages",
+        let line = build_sidecar_input(
             &json!({ "ep_id": "123" }),
             &credential,
             Some("http://127.0.0.1:7890"),
@@ -1814,9 +1595,11 @@ mod tests {
         .unwrap();
         assert!(!line.contains('\n'));
         let parsed: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(parsed["id"], json!(7));
-        assert_eq!(parsed["cmd"], json!("chapter-pages"));
-        assert_eq!(parsed["args"]["ep_id"], json!("123"));
+        // 业务参数平铺在顶层, 不再有 id/cmd/args 包装
+        assert_eq!(parsed["ep_id"], json!("123"));
+        assert!(parsed.get("id").is_none());
+        assert!(parsed.get("cmd").is_none());
+        assert!(parsed.get("args").is_none());
         assert_eq!(
             parsed["cookie"],
             json!("SESSDATA=sess-value; bili_jct=csrf-value; buvid3=buvid-value; DedeUserID=12345")
@@ -1825,34 +1608,47 @@ mod tests {
         assert_eq!(parsed["proxy"], json!("http://127.0.0.1:7890"));
         assert_eq!(parsed["no_proxy"], json!("localhost"));
 
-        // 空凭据/无代理也必须显式下发四个空字符串, 覆盖常驻 worker 上一次的会话字段
-        let empty = build_request_line(
-            8,
-            "comic-detail",
-            &json!({ "comic_id": "1" }),
-            &Credential::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        // 空凭据/无代理也必须显式下发四个空字符串
+        let empty = build_sidecar_input(&json!({ "comic_id": "1" }), &Credential::default(), None, None).unwrap();
         let parsed: Value = serde_json::from_str(&empty).unwrap();
         assert_eq!(parsed["cookie"], json!(""));
         assert_eq!(parsed["buvid3"], json!(""));
         assert_eq!(parsed["proxy"], json!(""));
         assert_eq!(parsed["no_proxy"], json!(""));
 
-        let blank = build_request_line(
-            9,
-            "comic-detail",
-            &json!({ "comic_id": "1" }),
-            &Credential::default(),
-            Some(""),
-            Some(""),
-        )
-        .unwrap();
+        let blank =
+            build_sidecar_input(&json!({ "comic_id": "1" }), &Credential::default(), Some(""), Some("")).unwrap();
         let parsed: Value = serde_json::from_str(&blank).unwrap();
         assert_eq!(parsed["proxy"], json!(""));
         assert_eq!(parsed["no_proxy"], json!(""));
+
+        // Null 视为空对象; 非对象报错且不泄漏凭据
+        let null_input = build_sidecar_input(&Value::Null, &credential, None, None).unwrap();
+        let parsed: Value = serde_json::from_str(&null_input).unwrap();
+        assert_eq!(
+            parsed["cookie"],
+            json!("SESSDATA=sess-value; bili_jct=csrf-value; buvid3=buvid-value; DedeUserID=12345")
+        );
+        let error = build_sidecar_input(&json!(["not", "object"]), &credential, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("JSON 对象"));
+        assert!(!error.contains("sess-value"));
+        assert!(!error.contains("csrf-value"));
+    }
+
+    #[test]
+    fn sidecar_response_takes_last_json_object_with_ok() {
+        let stdout = "noise line\n{\"ok\":false,\"error\":\"first\"}\n{\"ok\":true,\"result\":{\"x\":1}}\n";
+        let parsed = parse_sidecar_response(stdout).unwrap();
+        assert_eq!(parsed["ok"], json!(true));
+        assert_eq!(parsed["result"]["x"], json!(1));
+
+        // 最后一行不是 JSON 时回退到最后一个带 ok 的 JSON 对象
+        let stdout = "{\"ok\":true,\"result\":1}\ntrailing log\n";
+        assert_eq!(parse_sidecar_response(stdout).unwrap()["result"], json!(1));
+        assert!(parse_sidecar_response("only logs\n").is_none());
+        assert!(parse_sidecar_response("{\"result\":1}").is_none());
     }
 
     #[test]
@@ -2041,211 +1837,6 @@ mod tests {
         assert_eq!(json_i64(&Value::Null), None);
     }
 
-    #[derive(Debug)]
-    struct FakeWorker {
-        id: usize,
-        alive: bool,
-        killed: bool,
-        can_pool: bool,
-        semaphore: Option<std::sync::Arc<Semaphore>>,
-        alive_checked_while_permit_held: bool,
-        dropped_while_permit_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        kill_observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    impl FakeWorker {
-        fn new(id: usize) -> Self {
-            Self {
-                id,
-                alive: true,
-                killed: false,
-                can_pool: true,
-                semaphore: None,
-                alive_checked_while_permit_held: false,
-                dropped_while_permit_held: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                kill_observed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            }
-        }
-
-        fn observing(id: usize, semaphore: std::sync::Arc<Semaphore>) -> Self {
-            let mut worker = Self::new(id);
-            worker.semaphore = Some(semaphore);
-            worker
-        }
-    }
-
-    impl PoolItem for FakeWorker {
-        fn is_alive(&mut self) -> bool {
-            if let Some(semaphore) = self.semaphore.as_ref() {
-                self.alive_checked_while_permit_held = semaphore.try_acquire().is_err();
-            }
-            self.alive
-        }
-
-        fn can_pool(&self) -> bool {
-            self.can_pool
-        }
-
-        fn kill(&mut self) {
-            self.killed = true;
-            self.alive = false;
-            self.kill_observed.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    impl Drop for FakeWorker {
-        fn drop(&mut self) {
-            if let Some(semaphore) = self.semaphore.as_ref()
-                && semaphore.try_acquire().is_err()
-            {
-                self.dropped_while_permit_held
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn pool_guard_returns_worker_before_releasing_permit() {
-        let semaphore = std::sync::Arc::new(Semaphore::new(1));
-        let pool = std::sync::Mutex::new(Vec::new());
-        let permit = semaphore.acquire().await.unwrap();
-        let worker = FakeWorker::observing(1, std::sync::Arc::clone(&semaphore));
-        drop(PoolGuard::new(worker, permit, &pool, 1));
-
-        let idle = pool.lock().unwrap();
-        assert_eq!(idle.len(), 1);
-        assert_eq!(idle[0].id, 1);
-        assert!(idle[0].alive_checked_while_permit_held);
-        assert!(!idle[0].killed);
-        drop(idle);
-        assert_eq!(semaphore.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    async fn pool_guard_discard_dead_and_full_pool_behavior() {
-        let semaphore = std::sync::Arc::new(Semaphore::new(1));
-        let pool = std::sync::Mutex::new(Vec::new());
-
-        // discard: kill 且不入池, 许可释放
-        let permit = semaphore.acquire().await.unwrap();
-        let mut guard = PoolGuard::new(FakeWorker::new(1), permit, &pool, 1);
-        guard.discard();
-        drop(guard);
-        assert!(pool.lock().unwrap().is_empty());
-        assert_eq!(semaphore.available_permits(), 1);
-
-        // 已死亡 worker 不入池
-        let permit = semaphore.acquire().await.unwrap();
-        let mut dead = FakeWorker::new(2);
-        dead.alive = false;
-        drop(PoolGuard::new(dead, permit, &pool, 1));
-        assert!(pool.lock().unwrap().is_empty());
-        assert_eq!(semaphore.available_permits(), 1);
-
-        // 池满时丢弃多余 worker: worker 在 permit 释放前 drop
-        pool.lock().unwrap().push(FakeWorker::new(3));
-        let permit = semaphore.acquire().await.unwrap();
-        let worker = FakeWorker::observing(4, std::sync::Arc::clone(&semaphore));
-        let dropped = std::sync::Arc::clone(&worker.dropped_while_permit_held);
-        drop(PoolGuard::new(worker, permit, &pool, 1));
-        let idle = pool.lock().unwrap();
-        assert_eq!(idle.len(), 1);
-        assert_eq!(idle[0].id, 3);
-        drop(idle);
-        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(semaphore.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    async fn pool_guard_stress_never_exceeds_capacity() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let semaphore = Semaphore::new(2);
-        let pool = std::sync::Mutex::new(Vec::new());
-        let next_id = AtomicUsize::new(1);
-        let live = AtomicUsize::new(0);
-        let max_live = AtomicUsize::new(0);
-        let semaphore_ref = &semaphore;
-        let pool_ref = &pool;
-        let next_id_ref = &next_id;
-        let live_ref = &live;
-        let max_live_ref = &max_live;
-        let tasks = (0..100).map(|task_id| async move {
-            let permit = semaphore_ref.acquire().await.unwrap();
-            let worker = {
-                let mut idle = pool_ref.lock().unwrap_or_else(|error| error.into_inner());
-                idle.pop()
-            };
-            let worker = worker.unwrap_or_else(|| FakeWorker::new(next_id_ref.fetch_add(1, Ordering::SeqCst)));
-            let guard = PoolGuard::new(worker, permit, pool_ref, 2);
-            let active = live_ref.fetch_add(1, Ordering::SeqCst) + 1;
-            max_live_ref.fetch_max(active, Ordering::SeqCst);
-            for step in 0..(task_id % 7 + 1) {
-                let idle_len = pool_ref.lock().unwrap_or_else(|error| error.into_inner()).len();
-                assert!(idle_len + live_ref.load(Ordering::SeqCst) <= 2);
-                if step % 2 == 0 {
-                    tokio::task::yield_now().await;
-                } else {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            }
-            live_ref.fetch_sub(1, Ordering::SeqCst);
-            drop(guard);
-        });
-        futures::future::join_all(tasks).await;
-
-        assert!(next_id.load(Ordering::SeqCst) - 1 <= 2);
-        assert!(max_live.load(Ordering::SeqCst) <= 2);
-        assert!(pool.lock().unwrap().len() <= 2);
-        assert_eq!(semaphore.available_permits(), 2);
-    }
-
-    #[tokio::test]
-    async fn pool_guard_cancellation_returns_worker_and_releases_permit() {
-        let semaphore = Semaphore::new(2);
-        let pool = std::sync::Mutex::new(Vec::new());
-        let cancelled = tokio::time::timeout(Duration::from_millis(20), async {
-            let permit = semaphore.acquire().await.unwrap();
-            let worker = {
-                let mut idle = pool.lock().unwrap();
-                idle.pop()
-            };
-            let worker = worker.unwrap_or_else(|| FakeWorker::new(1));
-            let _guard = PoolGuard::new(worker, permit, &pool, 2);
-            std::future::pending::<()>().await;
-        })
-        .await;
-        assert!(cancelled.is_err());
-        assert_eq!(pool.lock().unwrap().len(), 1);
-        assert_eq!(semaphore.available_permits(), 2);
-
-        // 取消后 worker 已回到池中, 后续任务复用而非新建
-        let permit = semaphore.acquire().await.unwrap();
-        let worker = pool.lock().unwrap().pop().expect("worker returned on cancel");
-        assert_eq!(worker.id, 1);
-        drop(PoolGuard::new(worker, permit, &pool, 2));
-        assert_eq!(pool.lock().unwrap().len(), 1);
-        assert_eq!(semaphore.available_permits(), 2);
-    }
-
-    #[tokio::test]
-    async fn pool_guard_drops_incomplete_exchange_worker_without_pooling() {
-        let semaphore = std::sync::Arc::new(Semaphore::new(1));
-        let pool = std::sync::Mutex::new(Vec::new());
-        let permit = semaphore.acquire().await.unwrap();
-        let mut worker = FakeWorker::observing(7, std::sync::Arc::clone(&semaphore));
-        // 模拟请求已写出但响应未完整消费时 future 被取消: can_pool=false 的 worker 不能入池.
-        worker.can_pool = false;
-        let kill_observed = std::sync::Arc::clone(&worker.kill_observed);
-        let dropped_while_permit_held = std::sync::Arc::clone(&worker.dropped_while_permit_held);
-        drop(PoolGuard::new(worker, permit, &pool, 1));
-
-        assert!(pool.lock().unwrap().is_empty());
-        assert!(kill_observed.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(dropped_while_permit_held.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(semaphore.available_permits(), 1);
-    }
-
     #[test]
     fn sidecar_timeout_scales_with_fetch_images_batch() {
         let images: Vec<Value> = (0..16).map(|_| json!({})).collect();
@@ -2316,121 +1907,5 @@ mod tests {
                 "allowlist must not include injectable env: {forbidden}"
             );
         }
-    }
-
-    static RATE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    fn reset_rate_state() {
-        PENDING_RATE_DEBT.store(0, std::sync::atomic::Ordering::SeqCst);
-        PENDING_RATE_CREDIT.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[tokio::test]
-    async fn rate_accounting_prepay_credit_and_failure_estimates() {
-        let _lock = RATE_TEST_LOCK.lock().await;
-        reset_rate_state();
-
-        assert_eq!(prepaid_twirp_calls("comic-detail"), 1);
-        assert_eq!(prepaid_twirp_calls("chapter-pages"), 1);
-        assert_eq!(prepaid_twirp_calls("fetch-images"), 0);
-        assert_eq!(prepaid_twirp_calls("unknown"), 0);
-        assert_eq!(estimated_twirp_calls("comic-detail"), 1);
-        assert_eq!(estimated_twirp_calls("chapter-pages"), 2);
-        assert_eq!(estimated_twirp_calls("fetch-images"), 1);
-
-        // comic-detail 预付 1, 实际 1: 无欠账无信用
-        record_rate_usage(1, prepaid_twirp_calls("comic-detail"));
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-        // 实际 0 次(早拒): 预付退还为信用, 下次预付可抵扣
-        record_rate_usage(0, prepaid_twirp_calls("comic-detail"));
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(consume_rate_credit());
-        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(!consume_rate_credit());
-        // 用信用抵扣后本次仍 0 次: 信用重新保留而不丢失
-        record_rate_usage(0, prepaid_twirp_calls("comic-detail"));
-        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // 用信用抵扣后本次实际 1 次: 信用被消费
-        assert!(consume_rate_credit());
-        record_rate_usage(1, prepaid_twirp_calls("chapter-pages"));
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-        // chapter-pages 预付 1, 实际 2 => 欠 1
-        record_rate_usage(2, prepaid_twirp_calls("chapter-pages"));
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 1);
-
-        // fetch-images 不预付: 实际 0 不增加, 实际 1 记完整 1
-        record_rate_usage(0, prepaid_twirp_calls("fetch-images"));
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 1);
-        record_rate_usage(1, prepaid_twirp_calls("fetch-images"));
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 2);
-
-        // 失败路径估算: chapter-pages 估算 2 扣预付 1 => 再欠 1
-        reset_rate_state();
-        record_rate_usage(
-            estimated_twirp_calls("chapter-pages"),
-            prepaid_twirp_calls("chapter-pages"),
-        );
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-        // fetch-images 失败估算 1, 未预付 => 欠 1
-        record_rate_usage(
-            estimated_twirp_calls("fetch-images"),
-            prepaid_twirp_calls("fetch-images"),
-        );
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 2);
-
-        // 并发信用抵扣不会出现负债务
-        reset_rate_state();
-        for _ in 0..4 {
-            record_rate_usage(0, prepaid_twirp_calls("comic-detail"));
-        }
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 4);
-        for _ in 0..4 {
-            assert!(consume_rate_credit());
-            record_rate_usage(1, prepaid_twirp_calls("comic-detail"));
-        }
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-        reset_rate_state();
-    }
-
-    #[tokio::test]
-    async fn rate_wait_guard_restores_remaining_debt_on_cancel_and_disarms() {
-        let _lock = RATE_TEST_LOCK.lock().await;
-        reset_rate_state();
-
-        // 正常等待完并 disarm 后 drop 不再回填
-        let mut guard = RateWaitGuard::new(3);
-        guard.mark_waited();
-        guard.mark_waited();
-        guard.mark_waited();
-        guard.disarm();
-        drop(guard);
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-        // 模拟等待 debt(2) + prepay(1) 过程中被取消: 完成 1 次等待后取消, 剩余 2 次应回填债务
-        PENDING_RATE_DEBT.store(2, std::sync::atomic::Ordering::SeqCst);
-        let cancelled = tokio::time::timeout(Duration::from_millis(20), async {
-            let debt = PENDING_RATE_DEBT.swap(0, std::sync::atomic::Ordering::SeqCst);
-            let prepaid_now = prepaid_twirp_calls("comic-detail");
-            let mut guard = RateWaitGuard::new(debt.saturating_add(prepaid_now));
-            guard.mark_waited();
-            std::future::pending::<()>().await;
-            guard.disarm();
-        })
-        .await;
-        assert!(cancelled.is_err());
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-        reset_rate_state();
     }
 }

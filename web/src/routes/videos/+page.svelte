@@ -49,6 +49,7 @@
 
 	let videosData: VideosResponse | null = null;
 	let loading = false;
+	let loadRequestId = 0;
 
 	let lastSearch: string | null = null;
 
@@ -57,11 +58,16 @@
 
 	let forceReset = false;
 
+	// 对话框通过取消、Escape 或遮罩关闭时重置强制重置选项，避免下次打开残留
+	$: if (!resetAllDialogOpen) forceReset = false;
+
 	let updateAllDialogOpen = false;
 	let updatingAll = false;
 
 	let videoSources: VideoSourcesResponse | null = null;
 	let videoSourcesLoaded = false;
+	let videoSourcesLoading = false;
+	let videoSourcesError: string | null = null;
 	let filters: Record<string, Filter> | null = null;
 	let sourceMap: SvelteMap<string, { type: string; name: string }> = new SvelteMap();
 
@@ -108,6 +114,7 @@
 		createdFrom: string | null = null,
 		createdTo: string | null = null
 	) {
+		const requestId = ++loadRequestId;
 		loading = true;
 		try {
 			const params: Record<string, string | number | boolean> = {
@@ -133,14 +140,22 @@
 				params.created_to = createdTo;
 			}
 			const result = await api.getVideos(params);
+			if (requestId !== loadRequestId) {
+				return;
+			}
 			videosData = result.data;
 		} catch (error) {
+			if (requestId !== loadRequestId) {
+				return;
+			}
 			console.error('加载视频失败：', error);
 			toast.error('加载视频失败', {
 				description: (error as ApiError).message
 			});
 		} finally {
-			loading = false;
+			if (requestId === loadRequestId) {
+				loading = false;
+			}
 		}
 	}
 
@@ -247,6 +262,7 @@
 		} finally {
 			resettingAll = false;
 			resetAllDialogOpen = false;
+			forceReset = false;
 		}
 	}
 
@@ -377,14 +393,32 @@
 		sourceMap.clear();
 	}
 
+	async function loadVideoSources() {
+		if (videoSourcesLoading) return;
+		videoSourcesLoading = true;
+		videoSourcesError = null;
+		try {
+			videoSources = (await api.getVideoSources()).data;
+		} catch (error) {
+			console.error('加载视频源失败：', error);
+			videoSourcesError = (error as ApiError).message || '加载视频源失败';
+			toast.error('加载视频源失败', {
+				description: (error as ApiError).message
+			});
+		} finally {
+			videoSourcesLoading = false;
+			// 即使来源列表加载失败也允许后续 URL-sync 正常请求视频列表
+			videoSourcesLoaded = true;
+		}
+	}
+
 	onMount(async () => {
 		setBreadcrumb([
 			{
 				label: '视频'
 			}
 		]);
-		videoSources = (await api.getVideoSources()).data;
-		videoSourcesLoaded = true;
+		await loadVideoSources();
 	});
 
 	$: totalPages = videosData ? Math.ceil(videosData.total_count / pageSize) : 0;
@@ -493,6 +527,23 @@
 		</div>
 	</div>
 </div>
+
+{#if videoSourcesError}
+	<div
+		class="border-destructive/30 bg-destructive/5 mb-4 flex items-center justify-between gap-3 rounded-lg border px-4 py-3"
+	>
+		<div class="text-destructive min-w-0 text-sm">视频源加载失败：{videoSourcesError}</div>
+		<Button
+			size="sm"
+			variant="outline"
+			class="h-8 shrink-0 cursor-pointer text-xs font-medium"
+			onclick={loadVideoSources}
+			disabled={videoSourcesLoading}
+		>
+			{videoSourcesLoading ? '重试中...' : '重试'}
+		</Button>
+	</div>
+{/if}
 
 {#if videosData}
 	<div class="mb-6 flex items-center justify-between">

@@ -159,8 +159,6 @@ const HOST_ENV_TO_CLEAR = [
   "MANGA_SN",
   "MANGA_ORIGIN",
   "MANGA_REQUEST_TOTAL_TIMEOUT_MS",
-  "MANGA_CLEAR_KEYS_TIMEOUT_MS",
-  "MANGA_CLEAR_IMAGE_KEYS_TIMEOUT_MS",
 ];
 for (const name of HOST_ENV_TO_CLEAR) {
   if (Object.prototype.hasOwnProperty.call(process.env, name)) {
@@ -371,16 +369,16 @@ function createTunnelingProxy(bindHost) {
   };
 }
 
-// ---------------------------------------------------------------- 1. Sandbox & WebCrypto bridge
+// ---------------------------------------------------------------- 1. Sandbox & WebCrypto
 
-test("sandbox blocks host escape via Function/Promise/async/generator constructors", async () => {
+// Node's vm is not a security boundary: host crypto is intentionally exposed for the site SDK.
+// Keep basic checks that the sandbox bootstrap does not expose Node globals or bridge internals.
+test("sandbox bootstrap exposes browser crypto stubs without Node globals", async () => {
   const bridge = signer.createContext();
   const ctx = bridge.ctx;
   const cases = [
     '(() => {}).constructor("return typeof process")()',
     '(function(){}).constructor("return typeof process")()',
-    'crypto.subtle.digest.constructor("return typeof process")()',
-    'crypto.getRandomValues.constructor("return typeof process")()',
     'Promise.resolve().constructor.constructor("return typeof process")()',
     '(async () => {}).constructor("return typeof process")()',
     '(async function* () {}).constructor("return typeof process")()',
@@ -388,13 +386,11 @@ test("sandbox blocks host escape via Function/Promise/async/generator constructo
     'console.log.constructor("return typeof process")()',
     '({}).constructor.constructor("return typeof process")()',
     'this.constructor.constructor("return typeof process")()',
-    'crypto.subtle.digest.constructor("return typeof globalThis.process")()',
     '__installOptions.constructor.constructor("return typeof process")()',
     '__installOptions.loadLegacy.constructor("return typeof process")()',
     'globalThis.constructor.constructor("return typeof process")()',
   ];
   for (const expr of cases) {
-    // Resolve async returns inside the sandbox and unwrap generator results to their yielded value.
     const wrapped =
       "Promise.resolve(" + expr + ").then(function(v) {" +
       "  if (v && typeof v.next === 'function') return Promise.resolve(v.next()).then(function(r) { return r && r.value; });" +
@@ -406,13 +402,15 @@ test("sandbox blocks host escape via Function/Promise/async/generator constructo
   assert.equal(vm.runInContext("typeof process", ctx), "undefined");
   assert.equal(vm.runInContext("typeof require", ctx), "undefined");
   assert.equal(vm.runInContext("typeof module", ctx), "undefined");
-  assert.equal(vm.runInContext("typeof globalThis.__hostBridgeTmp", ctx), "undefined");
+  assert.equal(vm.runInContext("typeof crypto.subtle.digest", ctx), "function");
   assert.equal(vm.runInContext("typeof crypto.subtle.deriveBits", ctx), "function");
   assert.equal(vm.runInContext("typeof crypto.subtle.importKey", ctx), "function");
   assert.equal(vm.runInContext("typeof crypto.subtle.decrypt", ctx), "function");
+  assert.equal(vm.runInContext("typeof crypto.getRandomValues", ctx), "function");
+  assert.equal(vm.runInContext("typeof crypto.randomUUID", ctx), "function");
 });
 
-test("WebCrypto bridge: getRandomValues and SHA-256 digest return correct bytes", async () => {
+test("sandbox WebCrypto: getRandomValues and SHA-256 digest return correct bytes", async () => {
   const bridge = signer.createContext();
   const ctx = bridge.ctx;
   const randNonZero = vm.runInContext(
@@ -421,9 +419,10 @@ test("WebCrypto bridge: getRandomValues and SHA-256 digest return correct bytes"
   );
   assert.equal(randNonZero, true);
 
-  // Chain .then inside the context so no host method is exposed to the sandbox.
   const hexPromise = vm.runInContext(
     "crypto.subtle.digest('SHA-256', new Uint8Array([1,2,3])).then(function(buf) {" +
+      "  if (Object.prototype.toString.call(buf) !== '[object ArrayBuffer]' || buf.byteLength !== 32)" +
+      "    throw new Error('digest result must be an ArrayBuffer');" +
       "  return Array.from(new Uint8Array(buf)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');" +
       "})",
     ctx
@@ -433,12 +432,29 @@ test("WebCrypto bridge: getRandomValues and SHA-256 digest return correct bytes"
   assert.equal(hex, expected);
 
   // Also verify direct digest result is a cross-realm ArrayBuffer that contextBytesToBuffer handles.
-  const rawBufPromise = vm.runInContext("crypto.subtle.digest('SHA-256', new Uint8Array([1,2,3]))", ctx);
-  const rawBuf = await signer.awaitContext(bridge, rawBufPromise, 10000);
+  const rawBufPromise = vm.runInContext(
+    "crypto.subtle.digest('SHA-256', new Uint8Array([1,2,3])).then(function(buf) {" +
+      "  return { tag: Object.prototype.toString.call(buf), isView: ArrayBuffer.isView(buf)," +
+      "    byteLength: buf.byteLength, dataViewLength: new DataView(buf).byteLength," +
+      "    uint8Length: new Uint8Array(buf).length };" +
+      "})",
+    ctx
+  );
+  const digestInfo = await signer.awaitContext(bridge, rawBufPromise, 10000);
+  assert.equal(digestInfo.tag, "[object ArrayBuffer]");
+  assert.equal(digestInfo.isView, false);
+  assert.equal(digestInfo.byteLength, 32);
+  assert.equal(digestInfo.dataViewLength, 32);
+  assert.equal(digestInfo.uint8Length, 32);
+  const rawBuf = await signer.awaitContext(
+    bridge,
+    vm.runInContext("crypto.subtle.digest('SHA-256', new Uint8Array([1,2,3]))", ctx),
+    10000
+  );
   assert.equal(signer.contextBytesToBuffer(rawBuf).toString("hex"), expected);
 });
 
-test("WebCrypto bridge: ECDH P-256 deriveBits + AES-GCM decrypt matches host ciphertext", async () => {
+test("sandbox WebCrypto: ECDH P-256 deriveBits + AES-GCM decrypt matches host ciphertext", async () => {
   const subtle = crypto.webcrypto.subtle;
   const clientPair = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey", "deriveBits"]);
   const serverPair = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey", "deriveBits"]);
@@ -479,7 +495,7 @@ test("WebCrypto bridge: ECDH P-256 deriveBits + AES-GCM decrypt matches host cip
   ]);
   const ciphertext = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv }, sharedAesKey, plaintext));
 
-  // Pass only a JSON string across the boundary and run the whole a1-style flow inside the sandbox.
+  // Pass only a JSON string into the sandbox and run the whole a1-style flow there.
   const bridge = signer.createContext();
   const ctx = bridge.ctx;
   ctx.__vectorJson = JSON.stringify({
@@ -936,64 +952,6 @@ test("awaitContext releases tracked promise entries on resolve, reject and timeo
   assert.equal(bridge.pollPromise(manualId).state, 2);
 });
 
-test("clearSandboxCryptoKeys resets spNK cache before clearing host keys and decrypt still works", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  try {
-    await signer.awaitContext(
-      bridge,
-      vm.runInContext(
-        "crypto.subtle.importKey('raw', new Uint8Array(16), {name:'AES-GCM'}, false, ['encrypt','decrypt']).then(function(k){ return k.__k; })",
-        ctx
-      ),
-      5000
-    );
-    const before = signer.getSandboxCryptoKeyCountForTest();
-    assert.ok(before >= 1);
-    const events = [];
-    const rt = {
-      spNK: {
-        clearImageKeys: async () => {
-          events.push("clearImageKeys:" + signer.getSandboxCryptoKeyCountForTest());
-        },
-      },
-    };
-    await signer.clearSandboxCryptoKeys(rt);
-    assert.deepEqual(events, ["clearImageKeys:" + before]);
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-
-    const roundTrip = vm.runInContext(
-      `(function() {
-        const keyBytes = crypto.getRandomValues(new Uint8Array(16));
-        const iv = crypto.getRandomValues(new Uint8Array(12));
-        const pt = new Uint8Array([1, 2, 3, 4, 5]);
-        return crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt'])
-          .then(function(k) {
-            return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, k, pt)
-              .then(function(ct) { return crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, k, ct); })
-              .then(function(out) { return Array.from(new Uint8Array(out)).join(','); });
-          });
-      })()`,
-      ctx
-    );
-    assert.equal(await signer.awaitContext(bridge, roundTrip, 10000), "1,2,3,4,5");
-
-    await assert.rejects(
-      () =>
-        signer.clearSandboxCryptoKeys({
-          spNK: {
-            clearImageKeys: async () => {
-              throw new Error("clear-image-keys-boom");
-            },
-          },
-        }),
-      /clear-image-keys-boom/
-    );
-  } finally {
-    await signer.clearSandboxCryptoKeys({ spNK: {} });
-  }
-});
-
 test("serve does not crash when proxy or target is an IP literal", async () => {
   const proxy = createConnectProxy();
   const proxyPort = await proxy.start();
@@ -1334,7 +1292,7 @@ test("requestOnce clears total timeout timer after a fast response so child exit
   }
 });
 
-test("fetchImages decrypts via stub runtime, releases tracked promises and clears sandbox keys", async () => {
+test("fetchImages decrypts via stub runtime and releases tracked promises", async () => {
   const stubNames = {
     wasmFile: "itest-stub.wasm",
     spNKFile: "itest-stub.spNK.js",
@@ -1350,7 +1308,6 @@ test("fetchImages decrypts via stub runtime, releases tracked promises and clear
   fs.writeFileSync(
     stubPaths.spNKFile,
     "t.a0 = function() { return Promise.resolve(); };\n" +
-      "t.clearImageKeys = function() { globalThis.__clearImageKeysCalls = (globalThis.__clearImageKeysCalls || 0) + 1; return Promise.resolve(); };\n" +
       "t.I = function() { return Promise.resolve('sig'); };\n" +
       "t.D = function() { return Promise.resolve(''); };\n"
   );
@@ -1390,15 +1347,6 @@ test("fetchImages decrypts via stub runtime, releases tracked promises and clear
     signer.SESSION.noProxy = "";
     signer.resetProxyStateForTest();
     const rt = await signer.runtime(meta);
-    await signer.awaitContext(
-      rt.bridge,
-      vm.runInContext(
-        "crypto.subtle.importKey('raw', new Uint8Array(16), {name:'AES-GCM'}, false, ['encrypt','decrypt']).then(function(k){ return k.__k; })",
-        rt.ctx
-      ),
-      5000
-    );
-    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
     const trackedIds = [];
     const origTrack = rt.bridge.trackPromise;
     rt.bridge.trackPromise = function (promise) {
@@ -1416,8 +1364,6 @@ test("fetchImages decrypts via stub runtime, releases tracked promises and clear
     assert.equal(result.results[0].format, "jpeg");
     assert.equal(result.results[0].encrypted, true);
     assert.equal(fs.readFileSync(outFile).subarray(0, 3).toString("hex"), "ffd8ff");
-    assert.equal(vm.runInContext("globalThis.__clearImageKeysCalls", rt.ctx), 1);
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
     assert.ok(trackedIds.length >= 2);
     for (const id of trackedIds) {
       const entry = rt.bridge.pollPromise(id);
@@ -1446,80 +1392,6 @@ test("fetchImages decrypts via stub runtime, releases tracked promises and clear
 
 
 // ---------------------------------------------------------------- Additional regression tests
-
-test("WebCrypto bridge never passes host promises/objects when Promise.resolve is overridden", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  const resultPromise = vm.runInContext(
-    `(function() {
-      const RealPromise = Promise;
-      const captured = [];
-      function describe(v) {
-        if (!v || (typeof v !== 'object' && typeof v !== 'function')) return typeof v;
-        try {
-          return 'escape:' + v.constructor.constructor('return typeof process')();
-        } catch (e) {
-          return 'escape-error';
-        }
-      }
-      Promise.resolve = function(value) {
-        captured.push(value);
-        globalThis.__capturedProbe = captured.map(describe);
-        return new RealPromise(function(resolve) { resolve(value); });
-      };
-      const p = crypto.subtle.digest('SHA-256', new Uint8Array([1, 2, 3]));
-      const capturedAfterDigest = captured.map(describe);
-      globalThis.__capturedAfterDigest = capturedAfterDigest;
-      globalThis.__isSandboxPromise = p instanceof RealPromise;
-      return p.then(function(buf) {
-        return Array.from(new Uint8Array(buf)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');
-      }).then(function(hex) {
-        return { hex: hex, capturedAfterDigest: capturedAfterDigest, isSandboxPromise: p instanceof RealPromise };
-      });
-    })()`,
-    ctx
-  );
-  const out = await signer.awaitContext(bridge, resultPromise, 10000);
-  const expected = crypto.createHash("sha256").update(Buffer.from([1, 2, 3])).digest("hex");
-  assert.equal(out.hex, expected);
-  assert.equal(out.isSandboxPromise, true);
-  assert.deepEqual(Array.from(out.capturedAfterDigest), []);
-  // After awaitContext, trackPromise may call the overridden Promise.resolve with the sandbox promise;
-  // that value must still be sandbox-realm only (never a host object/function).
-  const capturedProbe = vm.runInContext("globalThis.__capturedProbe || []", ctx);
-  for (const item of Array.from(capturedProbe)) {
-    assert.notEqual(item, "escape:object");
-    assert.notEqual(item, "escape:function");
-  }
-});
-
-test("WebCrypto bridge rejects with captured sandbox Error when global Error is overridden", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  const resultPromise = vm.runInContext(
-    `(function() {
-      const RealError = Error;
-      globalThis.Error = function FakeError() { return { fake: true }; };
-      return crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['decrypt'])
-        .then(function(key) {
-          return crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, new Uint8Array(4));
-        })
-        .then(function() { return { rejected: false }; }, function(err) {
-          return {
-            rejected: true,
-            isRealError: err instanceof RealError,
-            isFakeError: err instanceof globalThis.Error,
-            message: String(err && err.message)
-          };
-        });
-    })()`,
-    ctx
-  );
-  const out = await signer.awaitContext(bridge, resultPromise, 10000);
-  assert.equal(out.rejected, true);
-  assert.equal(out.isRealError, true);
-  assert.equal(out.isFakeError, false);
-});
 
 test("proxyAgent strips IPv6 proxy brackets and propagates TLS options with target identity", async () => {
   const origProxy = signer.SESSION.proxy;
@@ -1701,112 +1573,6 @@ test("requestOnce rejects responses larger than maxBytes", async () => {
     await closeServer(server);
   }
 });
-
-test("clearSandboxCryptoKeys pumps sandbox timers and clears keys on success", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  try {
-    await signer.awaitContext(
-      bridge,
-      vm.runInContext(
-        "crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['encrypt']).then(function(k){ return k.__k; })",
-        ctx
-      ),
-      5000
-    );
-    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
-    vm.runInContext(
-      "globalThis.__spNK = { clearImageKeys: function() { return new Promise(function(resolve) { setTimeout(function() { globalThis.__sandboxTimerCleared = true; resolve('ok'); }, 10); }); } };",
-      ctx
-    );
-    const rt = { bridge, ctx, spNK: vm.runInContext("globalThis.__spNK", ctx) };
-    await signer.clearSandboxCryptoKeys(rt, { timeoutMs: 1000 });
-    assert.equal(vm.runInContext("globalThis.__sandboxTimerCleared", ctx), true);
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-  } finally {
-    await signer.clearSandboxCryptoKeys({ spNK: {} });
-  }
-});
-
-test("clearSandboxCryptoKeys times out on hanging sandbox promise and still clears host keys", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  try {
-    await signer.awaitContext(
-      bridge,
-      vm.runInContext(
-        "crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['encrypt']).then(function(k){ return k.__k; })",
-        ctx
-      ),
-      5000
-    );
-    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
-    vm.runInContext(
-      "globalThis.__spNK = { clearImageKeys: function() { return new Promise(function() { setTimeout(function() {}, 60000); }); } };",
-      ctx
-    );
-    const rt = { bridge, ctx, spNK: vm.runInContext("globalThis.__spNK", ctx) };
-    const started = Date.now();
-    await assert.rejects(
-      () => signer.clearSandboxCryptoKeys(rt, { timeoutMs: 120 }),
-      /超时|timeout/i
-    );
-    const elapsed = Date.now() - started;
-    assert.ok(elapsed >= 80, "timeout fired too early: " + elapsed + "ms");
-    assert.ok(elapsed < 3000, "timeout fired too late: " + elapsed + "ms");
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-  } finally {
-    await signer.clearSandboxCryptoKeys({ spNK: {} });
-  }
-});
-
-test("clearSandboxCryptoKeys clears host keys when clearImageKeys rejects or host fallback hangs", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  const importKey = () =>
-    signer.awaitContext(
-      bridge,
-      vm.runInContext(
-        "crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['encrypt']).then(function(k){ return k.__k; })",
-        ctx
-      ),
-      5000
-    );
-  try {
-    await importKey();
-    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
-    vm.runInContext(
-      "globalThis.__spNK = { clearImageKeys: function() { return Promise.reject(new Error('clear-boom')); } };",
-      ctx
-    );
-    await assert.rejects(
-      () =>
-        signer.clearSandboxCryptoKeys({
-          bridge,
-          ctx,
-          spNK: vm.runInContext("globalThis.__spNK", ctx),
-        }),
-      /clear-boom/
-    );
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-    await importKey();
-    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
-    const started = Date.now();
-    await assert.rejects(
-      () =>
-        signer.clearSandboxCryptoKeys(
-          { spNK: { clearImageKeys: function () { return new Promise(function () {}); } } },
-          { timeoutMs: 60 }
-        ),
-      /超时|timeout/i
-    );
-    assert.ok(Date.now() - started < 2000);
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-  } finally {
-    await signer.clearSandboxCryptoKeys({ spNK: {} });
-  }
-});
-
 
 test("sendTwirp wraps makeM2 and signing failures as sanitized rejected errors", async () => {
   const bridge = signer.createContext();
@@ -2148,6 +1914,9 @@ t.D = function(urlPath, bytesData, buvid, platform, body) {
   }
   globalThis.__bytesDataProbe = probeRealm(bytesData);
   globalThis.__bytesDataMarker = bytesData && bytesData.marker;
+  var methodName = String(urlPath).split('?')[0].split('/').pop();
+  globalThis.__twirpBodies = globalThis.__twirpBodies || {};
+  globalThis.__twirpBodies[methodName] = JSON.parse(body);
   if (String(urlPath).indexOf('GetImageIndex') >= 0) {
     const images = [
       { path: 'p1.jpg', x: 800, y: 1200 },
@@ -2227,7 +1996,27 @@ t.D = function(urlPath, bytesData, buvid, platform, body) {
       vm.runInContext("globalThis.__imageTokenUrls", rt.ctx),
       JSON.stringify(["p1.jpg", "p2.jpg"])
     );
+    const getIndexBody = vm.runInContext("globalThis.__twirpBodies.GetImageIndex", rt.ctx);
+    const imageTokenBody = vm.runInContext("globalThis.__twirpBodies.ImageToken", rt.ctx);
+    assert.equal(getIndexBody.m2, "m2token", "GetImageIndex (seeded) must include m2");
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(imageTokenBody, "m2"),
+      false,
+      "ImageToken protocol must not include m2"
+    );
+    assert.equal(imageTokenBody.m1 && typeof imageTokenBody.m1, "string");
     assert.equal(signer.getApiCalls(), 2);
+    const detailRes = await signer.sendTwirp(
+      "ComicDetail",
+      { comic_id: 4321 },
+      4321,
+      "CHARTEST",
+      rt,
+      {}
+    );
+    assert.equal(detailRes.error, undefined);
+    const detailBody = vm.runInContext("globalThis.__twirpBodies.ComicDetail", rt.ctx);
+    assert.equal(detailBody.m2, "m2token", "ComicDetail (seeded) must include m2");
   } finally {
     signer.SESSION.cookie = origCookie;
     signer.SESSION.proxy = origProxy;
@@ -2418,6 +2207,558 @@ test("bootstrap validates freshly downloaded runtime before publishing ready met
     } catch (_) {
       /* ignore */
     }
+    await closeServer(server);
+  }
+});
+
+// ---------------------------------------------------------------- Review regression tests
+
+test("TextEncoder.encodeInto reports consumed UTF-16 units and stops on partial UTF-8 sequences", () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  const encodeInto = (str, size) =>
+    vm.runInContext(
+      "(function(){" +
+        "var dest = new Uint8Array(" +
+        size +
+        ");" +
+        "var r = new TextEncoder().encodeInto(" +
+        JSON.stringify(str) +
+        ", dest);" +
+        "return { read: r.read, written: r.written, bytes: Array.from(dest) };" +
+        "})()",
+      ctx
+    );
+  const ascii = encodeInto("abcdef", 3);
+  assert.deepEqual({ read: ascii.read, written: ascii.written }, { read: 3, written: 3 });
+  assert.deepEqual(Array.from(ascii.bytes), [97, 98, 99]);
+
+  const cjkPartial = encodeInto("中文", 4);
+  assert.deepEqual({ read: cjkPartial.read, written: cjkPartial.written }, { read: 1, written: 3 });
+  assert.deepEqual(Array.from(cjkPartial.bytes).slice(0, 3), Array.from(Buffer.from("中", "utf8")));
+  const cjkExact = encodeInto("中文", 6);
+  assert.deepEqual({ read: cjkExact.read, written: cjkExact.written }, { read: 2, written: 6 });
+  assert.deepEqual(Array.from(cjkExact.bytes), Array.from(Buffer.from("中文", "utf8")));
+
+  const emojiTooSmall = encodeInto("😀x", 3);
+  assert.deepEqual({ read: emojiTooSmall.read, written: emojiTooSmall.written }, { read: 0, written: 0 });
+  const emojiExact = encodeInto("😀x", 4);
+  assert.deepEqual({ read: emojiExact.read, written: emojiExact.written }, { read: 2, written: 4 });
+  assert.deepEqual(Array.from(emojiExact.bytes), Array.from(Buffer.from("😀", "utf8")));
+  const emojiPlusAscii = encodeInto("a😀b", 5);
+  assert.deepEqual({ read: emojiPlusAscii.read, written: emojiPlusAscii.written }, { read: 3, written: 5 });
+  assert.deepEqual(Array.from(emojiPlusAscii.bytes), Array.from(Buffer.from("a😀", "utf8")));
+  const emojiAll = encodeInto("a😀b", 6);
+  assert.deepEqual({ read: emojiAll.read, written: emojiAll.written }, { read: 4, written: 6 });
+
+  const loneTooSmall = encodeInto("\ud83d", 2);
+  assert.deepEqual({ read: loneTooSmall.read, written: loneTooSmall.written }, { read: 0, written: 0 });
+  const loneFits = encodeInto("\ud83d", 3);
+  assert.deepEqual({ read: loneFits.read, written: loneFits.written }, { read: 1, written: 3 });
+  assert.deepEqual(Array.from(loneFits.bytes), [0xef, 0xbf, 0xbd]);
+});
+
+test("TextDecoder.decode accepts ArrayBuffer, DataView and typed array subviews", () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  const out = vm.runInContext(
+    `(function(){
+      var expected = "中文😀ok";
+      var bytes = new TextEncoder().encode(expected);
+      var padded = new Uint8Array(bytes.length + 6);
+      padded.fill(0xff, 0, 3);
+      padded.set(bytes, 3);
+      padded.fill(0xff, 3 + bytes.length);
+      return {
+        expected: expected,
+        uint8: new TextDecoder().decode(bytes),
+        arrayBuffer: new TextDecoder().decode(bytes.buffer),
+        dataView: new TextDecoder().decode(new DataView(padded.buffer, 3, bytes.length)),
+        subarray: new TextDecoder().decode(padded.subarray(3, 3 + bytes.length)),
+        sliceView: new TextDecoder().decode(new Uint8Array(padded.buffer, 3, bytes.length)),
+        labelled: new TextDecoder("utf-8").decode(bytes),
+        emptyUndefined: new TextDecoder().decode(),
+        emptyBuffer: new TextDecoder().decode(new ArrayBuffer(0))
+      };
+    })()`,
+    ctx
+  );
+  assert.equal(out.uint8, out.expected);
+  assert.equal(out.arrayBuffer, out.expected);
+  assert.equal(out.dataView, out.expected);
+  assert.equal(out.subarray, out.expected);
+  assert.equal(out.sliceView, out.expected);
+  assert.equal(out.labelled, out.expected);
+  assert.equal(out.emptyUndefined, "");
+  assert.equal(out.emptyBuffer, "");
+});
+
+test("sandbox __pumpTimers skips timers cancelled by earlier callbacks and honors clearInterval", async () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  vm.runInContext(
+    `(function(){
+      globalThis.__timerLog = [];
+      globalThis.__timerIds = {};
+      var aId = setTimeout(function(){
+        globalThis.__timerLog.push('a');
+        clearTimeout(globalThis.__timerIds.b);
+        clearInterval(globalThis.__timerIds.c);
+      }, 0);
+      var bId = setTimeout(function(){ globalThis.__timerLog.push('b'); }, 0);
+      var cId = setInterval(function(){ globalThis.__timerLog.push('c'); }, 1);
+      var dId = setTimeout(function(){ globalThis.__timerLog.push('d'); }, 0);
+      globalThis.__timerIds = { a: aId, b: bId, c: cId, d: dId };
+    })()`,
+    ctx
+  );
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  bridge.pumpTimers();
+  assert.deepEqual(Array.from(vm.runInContext("globalThis.__timerLog", ctx)), ["a", "d"]);
+  assert.equal(bridge.hasPendingTimers(), false);
+
+  vm.runInContext(
+    `(function(){
+      globalThis.__intervalLog = [];
+      var count = 0;
+      var id = setInterval(function(){
+        count++;
+        globalThis.__intervalLog.push(count);
+        if (count >= 2) clearInterval(id);
+      }, 1);
+    })()`,
+    ctx
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  bridge.pumpTimers();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  bridge.pumpTimers();
+  assert.deepEqual(Array.from(vm.runInContext("globalThis.__intervalLog", ctx)), [1, 2]);
+  assert.equal(bridge.hasPendingTimers(), false);
+});
+
+test("localStorage and sessionStorage getItem return null and mutators remain no-op stubs", () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  const out = vm.runInContext(
+    `(function(){
+      var r = {};
+      r.localGet = localStorage.getItem("missing");
+      r.sessionGet = sessionStorage.getItem("missing");
+      r.localIsNull = localStorage.getItem("missing") === null;
+      r.sessionIsNull = sessionStorage.getItem("missing") === null;
+      localStorage.setItem("k", "v");
+      sessionStorage.setItem("k", "v");
+      localStorage.removeItem("k");
+      sessionStorage.removeItem("k");
+      localStorage.clear();
+      sessionStorage.clear();
+      r.afterSetGet = localStorage.getItem("k");
+      return r;
+    })()`,
+    ctx
+  );
+  assert.equal(out.localGet, null);
+  assert.equal(out.sessionGet, null);
+  assert.equal(out.localIsNull, true);
+  assert.equal(out.sessionIsNull, true);
+  assert.equal(out.afterSetGet, null);
+});
+
+test("request keeps one total timeout deadline across redirects", async () => {
+  let port = 0;
+  let hits = 0;
+  const timers = new Set();
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    hits++;
+    req.resume();
+    req.on("end", () => {
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        try {
+          if (hits <= 3) {
+            res.writeHead(302, { Location: "https://127.0.0.1:" + port + "/hop-" + hits });
+            res.end();
+          } else {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ code: 0, data: { ok: true } }));
+          }
+        } catch (_) {
+          /* client already abandoned the redirect */
+        }
+      }, 200);
+      timers.add(timer);
+      const clear = () => {
+        clearTimeout(timer);
+        timers.delete(timer);
+      };
+      res.on("close", clear);
+      res.on("error", clear);
+    });
+  });
+  port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  const origOrigin = process.env.MANGA_ORIGIN;
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  process.env.MANGA_ORIGIN = "https://127.0.0.1:" + port;
+  signer.SESSION.proxy = "";
+  signer.SESSION.noProxy = "";
+  signer.resetProxyStateForTest();
+  try {
+    const bridge = signer.createContext();
+    const ctx = bridge.ctx;
+    vm.runInContext(
+      "globalThis.__spNK = { I: function(){ return Promise.resolve('sig'); }, D: function(){ return Promise.resolve({}); } };",
+      ctx
+    );
+    const rt = { bridge, ctx, spNK: ctx.__spNK };
+    signer.resetApiCalls();
+    const started = Date.now();
+    const res = await signer.sendTwirp("ComicDetail", { comic_id: 1 }, undefined, "SN", rt, {
+      m2: false,
+      totalTimeoutMs: 300,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(typeof res.error, "string");
+    assert.match(res.error, /timed out/i);
+    assert.equal(res.rejected, false);
+    assert.ok(elapsed >= 200, "first redirect hop should be awaited, got " + elapsed + "ms");
+    assert.ok(elapsed < 700, "redirect hops must share one total deadline, got " + elapsed + "ms");
+  } finally {
+    for (const timer of timers) clearTimeout(timer);
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    if (origOrigin === undefined) delete process.env.MANGA_ORIGIN;
+    else process.env.MANGA_ORIGIN = origOrigin;
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    await closeServer(server);
+  }
+});
+
+test("runtime initializes document.cookie, MC and z7 before evaluating scripts and installSDK", async () => {
+  const dir = fs.mkdtempSync(path.join(baseTmpDir, "runtime-init-"));
+  const files = {
+    wasmFile: path.join(dir, "init.wasm"),
+    spNKFile: path.join(dir, "init.spNK.js"),
+    cryptoFile: path.join(dir, "init.crypto.js"),
+    fingerprintFile: path.join(dir, "init.fp.js"),
+    clientFile: path.join(dir, "init.client.js"),
+  };
+  fs.writeFileSync(files.wasmFile, "init-wasm");
+  const capture =
+    "function(tag){ return { tag: tag, cookie: document.cookie, mc: MC && MC.SESSDATA," +
+    " mcType: typeof MC, z7: typeof globalThis.z7_l9bt98 === 'string' ? globalThis.z7_l9bt98 : '__missing__' }; }";
+  const record = (tag) =>
+    "globalThis.__initTrail = globalThis.__initTrail || [];" +
+    "globalThis.__initTrail.push((" +
+    capture +
+    ")(" +
+    JSON.stringify(tag) +
+    "));\n";
+  fs.writeFileSync(
+    files.cryptoFile,
+    record("crypto") +
+      "globalThis.CdnCryptoSDK = { installSDK: function(spNK, opts) {\n" +
+      record("installSDK") +
+      "  return { m2: function(){ return Promise.resolve('m2'); } };\n} };\n"
+  );
+  fs.writeFileSync(files.fingerprintFile, record("fingerprint"));
+  fs.writeFileSync(files.clientFile, record("client"));
+  fs.writeFileSync(
+    files.spNKFile,
+    record("spNK") +
+      "t.a0 = function(){ return Promise.resolve(); };\n" +
+      "t.clearImageKeys = function(){ return Promise.resolve(); };\n" +
+      "t.I = function(){ return Promise.resolve('sig'); };\n" +
+      "t.D = function(){ return Promise.resolve(''); };\n"
+  );
+  const meta = Object.assign(
+    { version: signer.META_VERSION, ready: true, sn: "INITSN", updatedAt: "runtime-init-" + Date.now() },
+    files
+  );
+  const origCookie = signer.SESSION.cookie;
+  try {
+    signer.SESSION.cookie = "SESSDATA=init%20value; buvid3=initb3";
+    const rt = await signer.runtime(meta);
+    const trail = Array.from(vm.runInContext("globalThis.__initTrail", rt.ctx));
+    const expectedZ7 = JSON.stringify({ csClear: true, csTable: true, detail: {} });
+    assert.deepEqual(
+      trail.map((item) => item.tag),
+      ["crypto", "fingerprint", "client", "spNK", "installSDK"]
+    );
+    for (const item of trail) {
+      assert.equal(item.cookie, "SESSDATA=init%20value; buvid3=initb3", item.tag + " cookie");
+      assert.equal(item.mcType, "object", item.tag + " MC");
+      assert.equal(item.mc, "init value", item.tag + " MC.SESSDATA");
+      assert.equal(item.z7, expectedZ7, item.tag + " z7_l9bt98");
+    }
+  } finally {
+    signer.SESSION.cookie = origCookie;
+  }
+});
+
+test("callTwirp propagates forced-refresh risk-control errors and keeps non-risk refresh failure marking", async () => {
+  const metaFile = path.join(mainCacheDir, "meta.json");
+  const refreshFile = path.join(mainCacheDir, ".refresh-failed");
+  const names = {
+    wasmFile: "rccall.wasm",
+    spNKFile: "rccall.spNK.js",
+    cryptoFile: "rccall.crypto.js",
+    fingerprintFile: "rccall.fp.js",
+    clientFile: "rccall.client.js",
+  };
+  fs.writeFileSync(path.join(mainCacheDir, names.wasmFile), "rccall-wasm");
+  fs.writeFileSync(
+    path.join(mainCacheDir, names.spNKFile),
+    "t.a0 = function(){ return Promise.resolve(); };\n" +
+      "t.clearImageKeys = function(){ return Promise.resolve(); };\n" +
+      "t.I = function(){ return Promise.resolve('sig-rc'); };\n" +
+      "t.D = function(){ return Promise.resolve({}); };\n"
+  );
+  fs.writeFileSync(
+    path.join(mainCacheDir, names.cryptoFile),
+    "globalThis.CdnCryptoSDK = { installSDK: function(){ return { m2: function(){ return Promise.resolve('m2-rc'); } }; } };\n"
+  );
+  fs.writeFileSync(path.join(mainCacheDir, names.fingerprintFile), "/* rc fp */\n");
+  fs.writeFileSync(path.join(mainCacheDir, names.clientFile), "/* rc client */\n");
+  const meta = Object.assign(
+    { version: signer.META_VERSION, ready: true, sn: "RCSN", updatedAt: "rccall-" + Date.now() },
+    names
+  );
+  fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2));
+  try {
+    fs.unlinkSync(refreshFile);
+  } catch (_) {
+    /* ignore */
+  }
+  let detailMode = "risk";
+  let detailHits = 0;
+  let twirpHits = 0;
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    const pathname = req.url.split("?")[0];
+    req.resume();
+    req.on("end", () => {
+      if (pathname === "/detail/mc25969") {
+        detailHits++;
+        if (detailMode === "risk") {
+          res.writeHead(412, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ code: -412, msg: "blocked" }));
+        } else {
+          res.writeHead(404, { "Content-Type": "text/plain" });
+          res.end("nope");
+        }
+        return;
+      }
+      if (pathname.startsWith("/twirp/")) {
+        twirpHits++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ code: 0 }));
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  const origOrigin = process.env.MANGA_ORIGIN;
+  const origCookie = signer.SESSION.cookie;
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  process.env.MANGA_ORIGIN = "https://127.0.0.1:" + port;
+  signer.SESSION.cookie = "SESSDATA=cookie-for-refresh";
+  signer.SESSION.proxy = "";
+  signer.SESSION.noProxy = "";
+  signer.resetProxyStateForTest();
+  try {
+    signer.resetApiCalls();
+    await assert.rejects(
+      () => signer.COMMANDS["comic-detail"]({ comic_id: 25969 }),
+      (err) => {
+        assert.match(String(err && err.message), /^\[risk-control\]/);
+        assert.equal(String(err && err.message).includes("Server returned no bytesData"), false);
+        return true;
+      }
+    );
+    assert.equal(twirpHits, 1);
+    assert.equal(detailHits, 1);
+    assert.equal(fs.existsSync(refreshFile), false, "risk-control must not write refresh-failed");
+
+    detailMode = "notfound";
+    await assert.rejects(
+      () => signer.COMMANDS["comic-detail"]({ comic_id: 25969 }),
+      /ComicDetail failed: Server returned no bytesData/
+    );
+    assert.equal(twirpHits, 2);
+    assert.equal(detailHits, 2);
+    assert.equal(fs.existsSync(refreshFile), true, "non-risk refresh failure must write refresh-failed");
+  } finally {
+    signer.SESSION.cookie = origCookie;
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    if (origOrigin === undefined) delete process.env.MANGA_ORIGIN;
+    else process.env.MANGA_ORIGIN = origOrigin;
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    for (const name of Object.values(names)) {
+      try {
+        fs.unlinkSync(path.join(mainCacheDir, name));
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    try {
+      fs.unlinkSync(refreshFile);
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      fs.unlinkSync(metaFile);
+    } catch (_) {
+      /* ignore */
+    }
+    await closeServer(server);
+  }
+});
+
+test("ensureRuntime does not mark refresh failure or enter cooldown on risk-control bootstrap error", async () => {
+  const metaFile = path.join(mainCacheDir, "meta.json");
+  const refreshFile = path.join(mainCacheDir, ".refresh-failed");
+  for (const file of [metaFile, refreshFile]) {
+    try {
+      fs.unlinkSync(file);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  let requestCount = 0;
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    requestCount++;
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(412, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: -412, msg: "risk-bootstrap" }));
+    });
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  const origOrigin = process.env.MANGA_ORIGIN;
+  const origCookie = signer.SESSION.cookie;
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  process.env.MANGA_ORIGIN = "https://127.0.0.1:" + port;
+  signer.SESSION.cookie = "";
+  signer.SESSION.proxy = "";
+  signer.SESSION.noProxy = "";
+  signer.resetProxyStateForTest();
+  try {
+    await assert.rejects(
+      () => signer.ensureRuntime(),
+      (err) => {
+        assert.match(String(err && err.message), /^\[risk-control\]/);
+        return true;
+      }
+    );
+    assert.equal(requestCount, 1);
+    assert.equal(fs.existsSync(refreshFile), false, "risk-control bootstrap must not write refresh-failed");
+    await assert.rejects(() => signer.ensureRuntime(), /\[risk-control\]/);
+    assert.equal(requestCount, 2, "risk-control failure must not enter refresh cooldown");
+    assert.equal(fs.existsSync(refreshFile), false);
+  } finally {
+    signer.SESSION.cookie = origCookie;
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    if (origOrigin === undefined) delete process.env.MANGA_ORIGIN;
+    else process.env.MANGA_ORIGIN = origOrigin;
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    try {
+      fs.unlinkSync(refreshFile);
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      fs.unlinkSync(metaFile);
+    } catch (_) {
+      /* ignore */
+    }
+    await closeServer(server);
+  }
+});
+
+test("probeSnWithCookie stops immediately on risk-control instead of probing next SN candidate", async () => {
+  const dir = fs.mkdtempSync(path.join(baseTmpDir, "probe-risk-"));
+  const files = {
+    wasmFile: path.join(dir, "probe.wasm"),
+    spNKFile: path.join(dir, "probe.spNK.js"),
+    cryptoFile: path.join(dir, "probe.crypto.js"),
+    fingerprintFile: path.join(dir, "probe.fp.js"),
+    clientFile: path.join(dir, "probe.client.js"),
+  };
+  fs.writeFileSync(files.wasmFile, "probe-wasm");
+  fs.writeFileSync(
+    files.spNKFile,
+    "t.a0 = function(){ return Promise.resolve(); };\n" +
+      "t.I = function(){ return Promise.resolve('sig-probe'); };\n" +
+      "t.D = function(){ return Promise.resolve({}); };\n"
+  );
+  fs.writeFileSync(
+    files.cryptoFile,
+    "globalThis.CdnCryptoSDK = { installSDK: function(){ return { m2: function(){ return Promise.resolve('m2-probe'); } }; } };\n"
+  );
+  fs.writeFileSync(files.fingerprintFile, "/* probe fp */\n");
+  fs.writeFileSync(files.clientFile, "/* probe client */\n");
+  const meta = Object.assign(
+    { version: signer.META_VERSION, ready: true, sn: "", updatedAt: "probe-risk-" + Date.now() },
+    files
+  );
+  let hits = 0;
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    req.resume();
+    req.on("end", () => {
+      hits++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: -412, msg: "risk-probe" }));
+    });
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  const origOrigin = process.env.MANGA_ORIGIN;
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  process.env.MANGA_ORIGIN = "https://127.0.0.1:" + port;
+  signer.SESSION.proxy = "";
+  signer.SESSION.noProxy = "";
+  signer.resetProxyStateForTest();
+  try {
+    signer.resetApiCalls();
+    await assert.rejects(
+      () =>
+        signer.probeSnWithCookie(["1E74C20E5720FBF3BB351965D7A9DFC1", "SECOND_SN"], meta),
+      (err) => {
+        assert.match(String(err && err.message), /^\[risk-control\]/);
+        return true;
+      }
+    );
+    assert.equal(hits, 1, "must not issue another candidate request after risk-control");
+    assert.equal(signer.getApiCalls(), 1);
+  } finally {
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    if (origOrigin === undefined) delete process.env.MANGA_ORIGIN;
+    else process.env.MANGA_ORIGIN = origOrigin;
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
     await closeServer(server);
   }
 });

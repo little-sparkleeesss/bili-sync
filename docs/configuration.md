@@ -102,7 +102,7 @@ curl -H 'Authorization: 你的token' http://127.0.0.1:12345/api/videos
 
 ## 哔哩哔哩漫画
 
-漫画视频源依赖 Node.js 运行内嵌的漫画签名/解密器（Docker 镜像已内置 Node.js）。使用二进制部署时需自行安装 Node.js，也可以通过环境变量 `BILI_SYNC_MANGA_NODE` 指定 `node` 可执行文件或所在目录。首次使用漫画功能时，程序会把内嵌的签名器释放到配置目录的 `tools/manga/` 下，并在同目录的 `cache/` 缓存站点资源。如通过代理访问外网，`MANGA_PROXY` / `MANGA_NO_PROXY` 同时作用于漫画签名器接口与普通图片/封面下载（`media_client`），未设置时回退复用 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量。两边的 HTTP 隧道代理均仅支持 `http://` / `https://` 协议；当 `ALL_PROXY` 指向 `socks5://` 等 SOCKS 代理时都会自动跳过该变量，请额外配置 `HTTPS_PROXY` 或 `MANGA_PROXY` 为 HTTP 代理地址（或配置直连可达网络）。
+漫画视频源依赖 Node.js 运行内嵌的漫画签名/解密器（Docker 镜像已内置 Node.js）。使用二进制部署时需自行安装 Node.js，也可以通过环境变量 `BILI_SYNC_MANGA_NODE` 指定 `node` 可执行文件或所在目录。首次使用漫画功能时，程序会把内嵌的签名器释放到配置目录的 `tools/manga/` 下，并在同目录的 `cache/` 缓存站点资源。如通过代理访问外网，`MANGA_PROXY` / `MANGA_NO_PROXY` 同时作用于漫画签名器接口与普通图片/封面下载（`media_client`），代理变量按 `MANGA_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`HTTP_PROXY`（以及对应小写形式）的顺序回退。两边的 HTTP 隧道代理均仅支持 `http://` / `https://` 协议；当 `ALL_PROXY` 等指向 `socks5://` 等 SOCKS 代理时会自动跳过该变量并继续尝试下一个代理变量，请额外配置 `HTTPS_PROXY` 或 `MANGA_PROXY` 为 HTTP 代理地址（或配置直连可达网络）。显式设置但畸形或不支持的代理值（如缺少主机名的 `http://`、`ftp://` 等）不会被静默丢弃或回退直连，而是保留该配置并让媒体客户端启动或签名器请求直接报错（fail-closed），请修正或移除对应环境变量。`MANGA_NO_PROXY` / `NO_PROXY` 的条目按主机/域匹配，端口部分会被忽略（与签名器实现一致），例如 `example.com:8080` 也会对 `example.com` 的所有端口生效。
 
 签名器会下载并执行哔哩哔哩漫画站点的 JS / wasm 脚本（Node 的 `vm` 模块不是安全边界）。请确保配置目录及 `tools/manga/cache/` 仅运行用户可写，不要把配置目录放在共享可写位置；程序会尝试将缓存目录权限收紧为 `0700`。
 

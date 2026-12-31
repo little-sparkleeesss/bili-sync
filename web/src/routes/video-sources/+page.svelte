@@ -94,8 +94,11 @@
 	let mangaPreview: MangaComicResponse | null = null;
 	let mangaPreviewLoading = false;
 	let mangaAutoFilledPath = '';
+	let mangaLookupToken = 0;
 
 	function handleMangaComicIdInput() {
+		mangaLookupToken += 1;
+		mangaPreviewLoading = false;
 		mangaPreview = null;
 		const shouldClearPath = mangaAutoFilledPath !== '' && mangaForm.path === mangaAutoFilledPath;
 		mangaAutoFilledPath = '';
@@ -322,7 +325,10 @@
 		collectionForm = { sid: '', mid: '', collection_type: '2', path: '' };
 		submissionForm = { upper_id: '', path: '' };
 		mangaForm = { comic_id: '', path: '' };
+		// 使上一次未完成的漫画查询失效
+		mangaLookupToken += 1;
 		mangaPreview = null;
+		mangaPreviewLoading = false;
 		mangaAutoFilledPath = '';
 		showAddDialog = true;
 	}
@@ -334,18 +340,19 @@
 			toast.error('请输入漫画 ID 或链接');
 			return;
 		}
+		const token = ++mangaLookupToken;
 		mangaPreview = null;
 		mangaPreviewLoading = true;
 		try {
 			const response = await api.getMangaComic(comicId);
-			if (mangaForm.comic_id.trim() !== comicId) {
+			if (token !== mangaLookupToken || mangaForm.comic_id.trim() !== comicId) {
 				return;
 			}
 			mangaPreview = response.data;
 			if (!mangaForm.path.trim()) {
 				try {
 					const pathResponse = await api.getDefaultPath('manga', response.data.title, true);
-					if (mangaForm.comic_id.trim() !== comicId) {
+					if (token !== mangaLookupToken || mangaForm.comic_id.trim() !== comicId) {
 						return;
 					}
 					if (!mangaForm.path.trim()) {
@@ -364,12 +371,17 @@
 				}
 			}
 		} catch (error) {
+			if (token !== mangaLookupToken || mangaForm.comic_id.trim() !== comicId) {
+				return;
+			}
 			mangaPreview = null;
 			toast.error('查询漫画失败', {
 				description: (error as ApiError).message
 			});
 		} finally {
-			mangaPreviewLoading = false;
+			if (token === mangaLookupToken) {
+				mangaPreviewLoading = false;
+			}
 		}
 	}
 

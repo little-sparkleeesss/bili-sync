@@ -42,7 +42,18 @@
 	let originalVideoStatuses = $state<number[]>([]);
 	let originalPageStatuses = $state<Record<number, number[]>>({});
 
-	$effect(() => {
+	// 由视频与分页数据组成稳定 key，避免直接依赖数组身份
+	const resetKey = $derived(
+		[
+			video.id,
+			video.download_status.join('\u0001'),
+			pages.map((page) => `${page.id}:${page.download_status.join('\u0001')}`).join('\u0002')
+		].join('\u0003')
+	);
+	let lastResetKey = '';
+	let wasOpen = false;
+
+	function resetStatusesFromProps() {
 		videoStatuses = [...video.download_status];
 		originalVideoStatuses = [...video.download_status];
 
@@ -64,6 +75,23 @@
 		} else {
 			pageStatuses = {};
 			originalPageStatuses = {};
+		}
+	}
+
+	// Sheet 关闭或重新打开时从 props 重新初始化；打开期间仅在视频/分页数据变化时同步
+	$effect(() => {
+		const isOpen = open;
+		const key = resetKey;
+		if (!isOpen) {
+			wasOpen = false;
+			lastResetKey = key;
+			resetStatusesFromProps();
+			return;
+		}
+		if (!wasOpen || lastResetKey !== key) {
+			wasOpen = true;
+			lastResetKey = key;
+			resetStatusesFromProps();
 		}
 	});
 

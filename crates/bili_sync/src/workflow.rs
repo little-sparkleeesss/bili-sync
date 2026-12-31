@@ -1248,11 +1248,16 @@ mod tests {
         };
         let first = manga_incremental_ep_ids(&comic, true, t0);
         assert_eq!(first.len(), 5);
-        // 未知 pubtime (epoch) 章节始终放行, 避免增量漏收
+        // 同秒章节使用 >= 纳入, 避免同秒新章被漏收; 未知 pubtime (epoch) 章节始终放行
         let inc = manga_incremental_ep_ids(&comic, false, t0);
         assert_eq!(
             inc,
-            HashSet::from(["103".to_string(), "104".to_string(), "105".to_string()])
+            HashSet::from([
+                "102".to_string(),
+                "103".to_string(),
+                "104".to_string(),
+                "105".to_string(),
+            ])
         );
     }
 
@@ -1364,7 +1369,8 @@ mod tests {
         assert_eq!(pending_first.len(), 1);
         assert_eq!(pending_first[0].0.bvid, "3001");
 
-        // 非首次扫描: latest_row_at 已推进, 老 pubtime 的新章节不再收录, 只收 pubtime > latest_row_at
+        // 非首次扫描: latest_row_at 已推进, 老 pubtime 的新章节不再收录, 只收 pubtime >= latest_row_at
+        // (3003 与水位同秒按 >= 纳入, 已存在章节由入库去重; 3004 早于水位被排除)
         source = manga::Entity::find_by_id(source.id).one(&db).await.unwrap().unwrap();
         assert!(source.latest_row_at > latest.naive_utc());
         let mut comic2 = comic.clone();
@@ -1374,7 +1380,7 @@ mod tests {
         let (is_first2, last_row2) = manga_first_scan_and_latest(&source, &db).await.unwrap();
         assert!(!is_first2);
         let filter_ids2 = manga_incremental_ep_ids(&comic2, is_first2, last_row2);
-        assert_eq!(filter_ids2, HashSet::from(["3005".to_string()]));
+        assert_eq!(filter_ids2, HashSet::from(["3003".to_string(), "3005".to_string()]));
         refresh_video_source(
             &source_enum,
             comic_into_video_stream(comic2.clone(), Some(filter_ids2)),
