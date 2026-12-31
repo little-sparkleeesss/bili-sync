@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::extract::{Extension, Path, Query};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -215,33 +215,43 @@ pub async fn reset_video_status(
         .iter_mut()
         .filter_map(|page_info| {
             let mut page_status = PageStatus::from(page_info.download_status);
-            let mut changed = (request.force && page_status.force_reset_failed()) || page_status.reset_failed();
+            let changed = if request.force {
+                page_status.force_reset_failed()
+            } else {
+                page_status.reset_failed()
+            };
+            if !changed {
+                return None;
+            }
             let mut new_status = i64::from(page_status);
             if is_manga {
-                let normalized = normalize_manga_page_reset_status(new_status);
-                changed |= normalized != page_info.download_status;
-                new_status = normalized;
+                new_status = normalize_manga_page_reset_status(new_status);
             }
-            if changed {
-                page_info.download_status = new_status;
-                Some(page_info.clone())
-            } else {
-                None
-            }
+            page_info.download_status = new_status;
+            Some(page_info.clone())
         })
         .collect::<Vec<_>>();
     let mut video_status = VideoStatus::from(video_info.download_status);
-    let mut video_resetted = (request.force && video_status.force_reset_failed()) || video_status.reset_failed();
+    let mut video_resetted = if request.force {
+        video_status.force_reset_failed()
+    } else {
+        video_status.reset_failed()
+    };
     if !resetted_pages_info.is_empty() {
         video_status.set(4, 0); //  将“分页下载”重置为 0
         video_resetted = true;
     }
-    if is_manga {
-        let normalized = normalize_manga_video_reset_status(i64::from(video_status), video_info.single_page.is_none());
-        if normalized != video_info.download_status {
-            video_resetted = true;
+    let is_unfilled_manga = is_manga && video_info.single_page.is_none();
+    if video_resetted {
+        if is_manga {
+            let normalized =
+                normalize_manga_video_reset_status(i64::from(video_status), video_info.single_page.is_none());
+            video_status = VideoStatus::from(normalized as u32);
         }
-        video_status = VideoStatus::from(normalized as u32);
+    } else if is_unfilled_manga && video_info.download_status != 0 {
+        // 未填充漫画章节无论何时都必须保持 0, 对异常残留状态做纠正
+        video_status = VideoStatus::from(0u32);
+        video_resetted = true;
     }
     let resetted_videos_info = if video_resetted {
         video_info.download_status = i64::from(video_status);
@@ -297,27 +307,10 @@ pub async fn clear_and_reset_video_status(
     {
         crate::manga_download::cleanup_staging_dir(std::path::Path::new(&manga.path), &bvid).await;
     }
-    let warning = if old_path.is_empty() {
-        None
-    } else {
-        let result = async {
-            let meta = tokio::fs::metadata(&old_path)
-                .await
-                .with_context(|| format!("删除本地路径「{old_path}」失败"))?;
-            if meta.is_dir() {
-                tokio::fs::remove_dir_all(&old_path)
-                    .await
-                    .with_context(|| format!("删除本地路径「{old_path}」失败"))?;
-            } else {
-                tokio::fs::remove_file(&old_path)
-                    .await
-                    .with_context(|| format!("删除本地路径「{old_path}」失败"))?;
-            }
-            Result::<_, anyhow::Error>::Ok(())
-        }
-        .await;
-        result.err().map(|e| format!("{:#}", e))
-    };
+    let warning = crate::manga_download::remove_manga_cbz_if_exists(&old_path, Some(id), &db)
+        .await
+        .err()
+        .map(|e| format!("{:#}", e));
     Ok(ApiResponse::ok(ClearAndResetVideoStatusResponse {
         warning,
         video: VideoInfo {
@@ -384,19 +377,20 @@ pub async fn reset_filtered_video_status(
         .into_iter()
         .filter_map(|mut page_info| {
             let mut page_status = PageStatus::from(page_info.download_status);
-            let mut changed = (request.force && page_status.force_reset_failed()) || page_status.reset_failed();
+            let changed = if request.force {
+                page_status.force_reset_failed()
+            } else {
+                page_status.reset_failed()
+            };
+            if !changed {
+                return None;
+            }
             let mut new_status = i64::from(page_status);
             if manga_video_ids.contains(&page_info.video_id) {
-                let normalized = normalize_manga_page_reset_status(new_status);
-                changed |= normalized != page_info.download_status;
-                new_status = normalized;
+                new_status = normalize_manga_page_reset_status(new_status);
             }
-            if changed {
-                page_info.download_status = new_status;
-                Some(page_info)
-            } else {
-                None
-            }
+            page_info.download_status = new_status;
+            Some(page_info)
         })
         .collect::<Vec<_>>();
     let video_ids_with_resetted_pages: HashSet<i32> = resetted_pages_info.iter().map(|page| page.video_id).collect();
@@ -404,26 +398,30 @@ pub async fn reset_filtered_video_status(
         .into_iter()
         .filter_map(|mut video_info| {
             let mut video_status = VideoStatus::from(video_info.download_status);
-            let mut video_resetted =
-                (request.force && video_status.force_reset_failed()) || video_status.reset_failed();
+            let mut video_resetted = if request.force {
+                video_status.force_reset_failed()
+            } else {
+                video_status.reset_failed()
+            };
             if video_ids_with_resetted_pages.contains(&video_info.id) {
                 video_status.set(4, 0); // 将"分页下载"重置为 0
                 video_resetted = true;
             }
-            let mut new_status = i64::from(video_status);
-            if video_info.manga_id.is_some() {
-                let normalized = normalize_manga_video_reset_status(new_status, video_info.single_page.is_none());
-                if normalized != video_info.download_status {
-                    video_resetted = true;
+            let is_manga = video_info.manga_id.is_some();
+            if !video_resetted {
+                if is_manga && video_info.single_page.is_none() && video_info.download_status != 0 {
+                    // 未填充漫画章节无论何时都必须保持 0, 对异常残留状态做纠正
+                    video_info.download_status = 0;
+                    return Some(video_info);
                 }
-                new_status = normalized;
+                return None;
             }
-            if video_resetted {
-                video_info.download_status = new_status;
-                Some(video_info)
-            } else {
-                None
+            let mut new_status = i64::from(video_status);
+            if is_manga {
+                new_status = normalize_manga_video_reset_status(new_status, video_info.single_page.is_none());
             }
+            video_info.download_status = new_status;
+            Some(video_info)
         })
         .collect::<Vec<_>>();
     let has_video_updates = !resetted_videos_info.is_empty();
@@ -465,11 +463,14 @@ pub async fn update_video_status(
     let has_video_updates = !request.video_updates.is_empty();
     if is_manga {
         if has_video_updates {
-            video_info.download_status = apply_manga_video_status_updates(
-                video_info.download_status,
-                &request.video_updates,
-                video_info.single_page.is_none(),
-            );
+            if video_info.single_page.is_none() {
+                return Err(InnerApiError::BadRequest(
+                    "分页尚未填充的漫画章节不可修改章节状态，请等待扫描填充分页后再操作".to_string(),
+                )
+                .into());
+            }
+            video_info.download_status =
+                apply_manga_video_status_updates(video_info.download_status, &request.video_updates, false);
         }
     } else {
         let mut video_status = VideoStatus::from(video_info.download_status);
@@ -562,7 +563,13 @@ pub async fn update_filtered_video_status(
     let mut updated_videos_count = 0;
     let mut updated_pages_count = 0;
     if has_video_updates {
-        all_videos.retain(|video_info| !(request.exclude_manga && video_info.manga_id.is_some()));
+        all_videos.retain(|video_info| {
+            if request.exclude_manga && video_info.manga_id.is_some() {
+                return false;
+            }
+            // 未填充分页的漫画章节不可修改章节状态, 不应用也不计入更新数量
+            !(video_info.manga_id.is_some() && video_info.single_page.is_none())
+        });
         for video_info in all_videos.iter_mut() {
             if video_info.manga_id.is_some() {
                 video_info.download_status = apply_manga_video_status_updates(
@@ -617,6 +624,9 @@ pub async fn update_filtered_video_status(
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
     use super::*;
 
     fn base_video_active_model() -> video::ActiveModel {
@@ -771,38 +781,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_video_status_keeps_unfilled_manga_zero_and_updates_filled() {
+    async fn update_video_status_rejects_unfilled_manga_and_updates_filled() {
         let (dir, db) = setup_test_db("video-status").await;
         let manga_id = insert_manga_source(&db, 101, dir.to_str().unwrap()).await;
         let unfilled = insert_test_video(&db, Some(manga_id), None, 0, "").await;
 
-        // 未填充章节设为 7 后仍为 0
-        let json = call_update_video_status(&db, unfilled.id, vec![status_update(4, 7)], vec![]).await;
-        assert_eq!(
-            json["data"]["video"]["download_status"],
-            serde_json::json!([0, 0, 0, 0, 0])
-        );
-        assert_eq!(
-            video::Entity::find_by_id(unfilled.id)
-                .one(&db)
-                .await
-                .unwrap()
-                .unwrap()
-                .download_status,
-            0
-        );
-
-        // 未填充章节只提交无效子任务下标仍为 0
-        call_update_video_status(&db, unfilled.id, vec![status_update(0, 7), status_update(3, 7)], vec![]).await;
-        assert_eq!(
-            video::Entity::find_by_id(unfilled.id)
-                .one(&db)
-                .await
-                .unwrap()
-                .unwrap()
-                .download_status,
-            0
-        );
+        // 未填充章节提交章节状态更新被拒绝, 且数据库保持不变
+        for updates in [
+            vec![status_update(4, 7)],
+            vec![status_update(0, 7), status_update(3, 7)],
+        ] {
+            let result = update_video_status(
+                Path(unfilled.id),
+                Extension(db.clone()),
+                ValidatedJson(UpdateVideoStatusRequest {
+                    video_updates: updates,
+                    page_updates: vec![],
+                }),
+            )
+            .await;
+            let Err(err) = result else {
+                panic!("updating unfilled manga video status should be rejected");
+            };
+            let resp = err.into_response();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                video::Entity::find_by_id(unfilled.id)
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .download_status,
+                0
+            );
+        }
 
         // 只更新分页时不改章节 download_status, 响应与库内一致
         let unfilled_page = insert_test_page(&db, unfilled.id, 1, 0).await;
@@ -1123,12 +1135,342 @@ mod tests {
 
         assert!(!cbz_path.exists(), "cbz should be deleted");
         assert!(!staging.exists(), "staging dir should be deleted");
+        let stored = video::Entity::find_by_id(inserted.last_insert_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.path, cbz_path.to_string_lossy(), "DB path should be preserved");
         let pages = page::Entity::find()
             .filter(page::Column::VideoId.eq(inserted.last_insert_id))
             .all(&db)
             .await
             .unwrap();
         assert!(pages.is_empty());
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn clear_and_reset_missing_path_has_no_warning_and_shared_path_is_kept() {
+        let (dir, db) = setup_test_db("clear-reset-safe").await;
+        let series_dir = dir.join("series");
+        let manga_id = insert_manga_source(&db, 110, series_dir.to_str().unwrap()).await;
+
+        // 不存在路径不应产生 warning
+        let missing = series_dir.join("missing.cbz");
+        let missing_str = missing.to_string_lossy().to_string();
+        let missing_row = insert_test_video(&db, Some(manga_id), Some(false), 0, &missing_str).await;
+        let resp = clear_and_reset_video_status(Path(missing_row.id), Extension(db.clone()))
+            .await
+            .unwrap();
+        let json = serde_json::to_value(resp).unwrap();
+        assert_eq!(json["data"]["warning"], serde_json::Value::Null);
+
+        // 被其它行引用的共享路径不删除物理文件
+        let shared = series_dir.join("shared.cbz");
+        tokio::fs::create_dir_all(&series_dir).await.unwrap();
+        tokio::fs::write(&shared, b"shared").await.unwrap();
+        let shared_str = shared.to_string_lossy().to_string();
+        let row_a = insert_test_video(&db, Some(manga_id), Some(false), 0, &shared_str).await;
+        let row_b = insert_test_video(&db, Some(manga_id), Some(false), 0, &shared_str).await;
+        let resp = clear_and_reset_video_status(Path(row_a.id), Extension(db.clone()))
+            .await
+            .unwrap();
+        let json = serde_json::to_value(resp).unwrap();
+        assert_eq!(json["data"]["warning"], serde_json::Value::Null);
+        assert!(shared.exists(), "path referenced by another row must be kept");
+
+        // 解除其它行引用后再清空重置才会删除文件
+        let mut other: video::ActiveModel = video::Entity::find_by_id(row_b.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        other.path = Set(String::new());
+        other.update(&db).await.unwrap();
+        let resp = clear_and_reset_video_status(Path(row_a.id), Extension(db.clone()))
+            .await
+            .unwrap();
+        let json = serde_json::to_value(resp).unwrap();
+        assert_eq!(json["data"]["warning"], serde_json::Value::Null);
+        assert!(!shared.exists());
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reset_filled_manga_without_failures_is_noop() {
+        let (dir, db) = setup_test_db("reset-noop").await;
+        let manga_id = insert_manga_source(&db, 111, dir.to_str().unwrap()).await;
+        let video_row = insert_test_video(&db, Some(manga_id), Some(false), 4095, "").await;
+        let page = insert_test_page(&db, video_row.id, 1, 0).await;
+
+        let resp = reset_video_status(
+            Path(video_row.id),
+            Extension(db.clone()),
+            Json(ResetVideoStatusRequest { force: false }),
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_value(resp).unwrap();
+        assert_eq!(json["data"]["resetted"], false);
+        assert_eq!(json["data"]["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            json["data"]["pages"][0]["download_status"],
+            serde_json::json!([0, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            json["data"]["video"]["download_status"],
+            serde_json::json!([7, 7, 7, 7, 0])
+        );
+
+        let stored_video = video::Entity::find_by_id(video_row.id).one(&db).await.unwrap().unwrap();
+        assert_eq!(stored_video.download_status, 4095);
+        let stored_page = page::Entity::find_by_id(page.id).one(&db).await.unwrap().unwrap();
+        assert_eq!(stored_page.download_status, 0);
+
+        // 批量重置同样不把纯归一化当作变更
+        let resp = reset_filtered_video_status(
+            Extension(db.clone()),
+            Json(ResetFilteredVideoStatusRequest {
+                collection: None,
+                favorite: None,
+                submission: None,
+                watch_later: None,
+                manga: Some(manga_id),
+                query: None,
+                status_filter: None,
+                validation_filter: None,
+                created_from: None,
+                created_to: None,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_value(resp).unwrap();
+        assert_eq!(json["data"]["resetted"], false);
+        assert_eq!(json["data"]["resetted_videos_count"], 0);
+        assert_eq!(json["data"]["resetted_pages_count"], 0);
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reset_failed_page_cascades_and_normalizes_video() {
+        let (dir, db) = setup_test_db("reset-cascade").await;
+        let manga_id = insert_manga_source(&db, 112, dir.to_str().unwrap()).await;
+        let completed = i64::from(VideoStatus::from([STATUS_OK; 5]));
+        let video_row = insert_test_video(&db, Some(manga_id), Some(false), completed, "").await;
+        let failed_page = i64::from(PageStatus::from([STATUS_OK, STATUS_OK, STATUS_OK, STATUS_OK, 2]));
+        let page = insert_test_page(&db, video_row.id, 1, failed_page).await;
+        let untouched_page = insert_test_page(&db, video_row.id, 2, 0).await;
+
+        let resp = reset_video_status(
+            Path(video_row.id),
+            Extension(db.clone()),
+            Json(ResetVideoStatusRequest { force: false }),
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_value(resp).unwrap();
+        assert_eq!(json["data"]["resetted"], true);
+        assert_eq!(json["data"]["pages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            json["data"]["pages"][0]["download_status"],
+            serde_json::json!([7, 7, 7, 7, 0])
+        );
+        assert_eq!(
+            json["data"]["pages"][1]["download_status"],
+            serde_json::json!([0, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            json["data"]["video"]["download_status"],
+            serde_json::json!([7, 7, 7, 7, 0])
+        );
+        assert_eq!(
+            page::Entity::find_by_id(page.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .download_status,
+            4095
+        );
+        assert_eq!(
+            page::Entity::find_by_id(untouched_page.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .download_status,
+            0
+        );
+        assert_eq!(
+            video::Entity::find_by_id(video_row.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .download_status,
+            4095
+        );
+
+        // 批量重置只统计真实被重置的分页
+        let second = insert_test_video(&db, Some(manga_id), Some(false), completed, "").await;
+        insert_test_page(&db, second.id, 1, failed_page).await;
+        let resp = reset_filtered_video_status(
+            Extension(db.clone()),
+            Json(ResetFilteredVideoStatusRequest {
+                collection: None,
+                favorite: None,
+                submission: None,
+                watch_later: None,
+                manga: Some(manga_id),
+                query: None,
+                status_filter: None,
+                validation_filter: None,
+                created_from: None,
+                created_to: None,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_value(resp).unwrap();
+        assert_eq!(json["data"]["resetted"], true);
+        assert_eq!(json["data"]["resetted_pages_count"], 1);
+        assert_eq!(json["data"]["resetted_videos_count"], 1);
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reset_force_resets_failed_video_status() {
+        let (dir, db) = setup_test_db("reset-force").await;
+        let manga_id = insert_manga_source(&db, 113, dir.to_str().unwrap()).await;
+        let failed_video = i64::from(VideoStatus::from([STATUS_OK, STATUS_OK, STATUS_OK, STATUS_OK, 2]));
+        let video_row = insert_test_video(&db, Some(manga_id), Some(false), failed_video, "").await;
+
+        let resp = reset_video_status(
+            Path(video_row.id),
+            Extension(db.clone()),
+            Json(ResetVideoStatusRequest { force: true }),
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_value(resp).unwrap();
+        assert_eq!(json["data"]["resetted"], true);
+        assert_eq!(
+            json["data"]["video"]["download_status"],
+            serde_json::json!([7, 7, 7, 7, 0])
+        );
+        assert_eq!(
+            video::Entity::find_by_id(video_row.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .download_status,
+            4095
+        );
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn update_filtered_status_skips_unfilled_manga_and_counts_filled() {
+        let (dir, db) = setup_test_db("filtered-unfilled").await;
+        let manga_id = insert_manga_source(&db, 114, dir.to_str().unwrap()).await;
+        let filled = insert_test_video(&db, Some(manga_id), Some(false), 4095, "").await;
+        let unfilled = insert_test_video(&db, Some(manga_id), None, 0, "").await;
+
+        let resp = update_filtered_video_status(
+            Extension(db.clone()),
+            ValidatedJson(UpdateFilteredVideoStatusRequest {
+                collection: None,
+                favorite: None,
+                submission: None,
+                watch_later: None,
+                manga: Some(manga_id),
+                query: None,
+                status_filter: None,
+                validation_filter: None,
+                created_from: None,
+                created_to: None,
+                video_updates: vec![status_update(4, 7)],
+                page_updates: vec![],
+                exclude_manga: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_value(resp).unwrap();
+        assert_eq!(json["data"]["success"], true);
+        assert_eq!(json["data"]["updated_videos_count"], 1);
+        assert_eq!(
+            <[u32; 5]>::from(VideoStatus::from(
+                video::Entity::find_by_id(filled.id)
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .download_status
+            )),
+            [7, 7, 7, 7, 7]
+        );
+        assert_eq!(
+            video::Entity::find_by_id(unfilled.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .download_status,
+            0
+        );
+
+        // 全部匹配行都是未填充漫画时没有实际更新, success=false 且 count=0
+        let manga_only_unfilled = insert_manga_source(&db, 115, dir.to_str().unwrap()).await;
+        let unfilled_only = insert_test_video(&db, Some(manga_only_unfilled), None, 0, "").await;
+        let resp = update_filtered_video_status(
+            Extension(db.clone()),
+            ValidatedJson(UpdateFilteredVideoStatusRequest {
+                collection: None,
+                favorite: None,
+                submission: None,
+                watch_later: None,
+                manga: Some(manga_only_unfilled),
+                query: None,
+                status_filter: None,
+                validation_filter: None,
+                created_from: None,
+                created_to: None,
+                video_updates: vec![status_update(4, 7)],
+                page_updates: vec![],
+                exclude_manga: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_value(resp).unwrap();
+        assert_eq!(json["data"]["success"], false);
+        assert_eq!(json["data"]["updated_videos_count"], 0);
+        assert_eq!(
+            video::Entity::find_by_id(unfilled_only.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .download_status,
+            0
+        );
 
         drop(db);
         let _ = tokio::fs::remove_dir_all(&dir).await;
