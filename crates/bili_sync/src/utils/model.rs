@@ -54,12 +54,19 @@ pub async fn filter_unhandled_video_pages(
         .context("filter unhandled video pages failed")
 }
 
+/// 单次 insert_many 的最大行数: video 每行约 25 个绑定参数, 30 行约 750 个,
+/// 低于旧版 SQLite 999 个绑定变量的上限, 与 refresh_video_source 的分块粒度保持一致
+const CREATE_VIDEOS_CHUNK_SIZE: usize = 30;
+
 /// 尝试创建 Video Model，如果发生冲突则忽略
 pub async fn create_videos(
     videos_info: Vec<VideoInfo>,
     video_source: &VideoSourceEnum,
     connection: &DatabaseConnection,
 ) -> Result<()> {
+    if videos_info.is_empty() {
+        return Ok(());
+    }
     let video_models = videos_info
         .into_iter()
         .map(|v| {
@@ -68,12 +75,19 @@ pub async fn create_videos(
             model
         })
         .collect::<Vec<_>>();
-    video::Entity::insert_many(video_models)
-        // 这里想表达的是 on 索引名，但 sea-orm 的 api 似乎只支持列名而不支持索引名，好在留空可以达到相同的目的
-        .on_conflict(OnConflict::new().do_nothing().to_owned())
-        .do_nothing()
-        .exec(connection)
-        .await?;
+    let mut video_models = video_models.into_iter();
+    loop {
+        let chunk = video_models.by_ref().take(CREATE_VIDEOS_CHUNK_SIZE).collect::<Vec<_>>();
+        if chunk.is_empty() {
+            break;
+        }
+        video::Entity::insert_many(chunk)
+            // 这里想表达的是 on 索引名，但 sea-orm 的 api 似乎只支持列名而不支持索引名，好在留空可以达到相同的目的
+            .on_conflict(OnConflict::new().do_nothing().to_owned())
+            .do_nothing()
+            .exec(connection)
+            .await?;
+    }
     Ok(())
 }
 
@@ -314,4 +328,89 @@ pub async fn save_db_config(config: &Config, connection: &DatabaseConnection) ->
         .await
         .context("Failed to save config to database")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeZone, Utc};
+    use sea_orm::PaginatorTrait;
+
+    use super::*;
+    use crate::database::{database_url, setup_database};
+
+    fn manga_video_info(index: i32) -> VideoInfo {
+        VideoInfo::Manga {
+            __marker: (),
+            title: "测试漫画".to_string(),
+            bvid: format!("ep{index}"),
+            cover: String::new(),
+            intro: String::new(),
+            pubtime: Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
+            show_title: Some(format!("第{index}话")),
+            episode_number: Some(index),
+            share_copy: None,
+            author: Some("作者".to_string()),
+            is_locked: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_videos_handles_more_than_sqlite_bind_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "bili-sync-create-videos-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let db = setup_database(&database_url(&dir.join("test.sqlite"))).await.unwrap();
+        let manga_id = manga::Entity::insert(manga::ActiveModel {
+            comic_id: Set(9527),
+            name: Set("测试漫画".to_string()),
+            path: Set(dir.to_string_lossy().to_string()),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap()
+        .last_insert_id;
+        let source = manga::Entity::find_by_id(manga_id).one(&db).await.unwrap().unwrap();
+        let video_source = VideoSourceEnum::Manga(source);
+
+        // 超过旧版 SQLite 1310 个绑定变量上限(25 列 * 1400 行), 分块插入应成功
+        let videos = (0..1400).map(manga_video_info).collect::<Vec<_>>();
+        create_videos(videos, &video_source, &db).await.unwrap();
+
+        let count = video::Entity::find().count(&db).await.unwrap();
+        assert_eq!(count, 1400);
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn create_videos_empty_input_is_noop() {
+        let dir = std::env::temp_dir().join(format!(
+            "bili-sync-create-videos-empty-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let db = setup_database(&database_url(&dir.join("test.sqlite"))).await.unwrap();
+        let manga_id = manga::Entity::insert(manga::ActiveModel {
+            comic_id: Set(9528),
+            name: Set("测试漫画".to_string()),
+            path: Set(dir.to_string_lossy().to_string()),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap()
+        .last_insert_id;
+        let source = manga::Entity::find_by_id(manga_id).one(&db).await.unwrap().unwrap();
+        let video_source = VideoSourceEnum::Manga(source);
+
+        create_videos(Vec::new(), &video_source, &db).await.unwrap();
+        assert_eq!(video::Entity::find().count(&db).await.unwrap(), 0);
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }

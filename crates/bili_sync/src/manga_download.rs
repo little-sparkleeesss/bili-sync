@@ -12,10 +12,11 @@
 //! `manifest.json` 中的 URL 指纹(去 query), 章节成功后在一个事务里更新所有 `page` 行与
 //! `video` 行, 随后清理暂存目录
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bili_sync_entity::{page, video};
@@ -25,7 +26,7 @@ use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::*;
 use sea_orm::{PaginatorTrait, QuerySelect, TransactionTrait};
 use tokio::io::AsyncReadExt;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::adapter::VideoSourceEnum;
@@ -43,6 +44,11 @@ const MAX_RETRY: u32 = 4;
 const STAGING_ROOT_NAME: &str = ".pages";
 const SPECIALS_DIR_NAME: &str = "Specials";
 const ENCRYPTED_BATCH_SIZE: usize = 16;
+const STAGING_MANIFEST_NAME: &str = "manifest.json";
+const PREVIOUS_CBZ_MARKER_NAME: &str = ".previous_cbz";
+const MANIFEST_FLUSH_THRESHOLD: usize = 16;
+const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// 保护特典选号与 `video.path` 落库这一小段临界区, 保证并发特典不重号且重启后可复用同一编号
 static SPECIAL_ALLOC_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
@@ -61,6 +67,10 @@ pub async fn download_manga_chapter(
     let subtasks: [u32; 5] = status.into();
 
     if video_model.single_page.is_none() {
+        return Ok(video_model);
+    }
+    // 尚未到发布时间的已填充章节等下一轮再下载: 不修改状态、不联网、不消耗重试
+    if video_model.pubtime.and_utc() > chrono::Utc::now() {
         return Ok(video_model);
     }
     if !status.should_run()[CHAPTER_SUBTASK_OFFSET] {
@@ -132,6 +142,14 @@ pub async fn cleanup_staging_dir(series_dir: &Path, ep_id: &str) {
     let _ = tokio::fs::remove_dir(&staging_root).await;
 }
 
+/// 删除共享 CBZ 路径的结果, 供调用方决定是否需要提示.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemovalOutcome {
+    Removed,
+    Missing,
+    SkippedShared,
+}
+
 /// 删除漫画本地 CBZ（或目录）：文件不存在（NotFound）视为成功；
 /// 若数据库中仍有其它 video 行引用同一路径，则跳过物理删除（避免误删共享路径文件）。
 /// `exclude_video_id` 传当前正在操作的章节 ID（若行已被删除可传 None）。
@@ -139,10 +157,10 @@ pub(crate) async fn remove_manga_cbz_if_exists(
     path: &str,
     exclude_video_id: Option<i32>,
     connection: &DatabaseConnection,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RemovalOutcome> {
     let path = path.trim();
     if path.is_empty() {
-        return Ok(());
+        return Ok(RemovalOutcome::Missing);
     }
     let mut query = video::Entity::find().filter(video::Column::Path.eq(path));
     if let Some(exclude_video_id) = exclude_video_id {
@@ -151,11 +169,11 @@ pub(crate) async fn remove_manga_cbz_if_exists(
     let ref_count = query.count(connection).await?;
     if ref_count > 0 {
         tracing::debug!("路径「{path}」仍被其它 {ref_count} 条视频记录引用, 跳过删除");
-        return Ok(());
+        return Ok(RemovalOutcome::SkippedShared);
     }
     let meta = match tokio::fs::metadata(path).await {
         Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(RemovalOutcome::Missing),
         Err(error) => return Err(anyhow::Error::new(error).context(format!("删除本地路径「{path}」失败"))),
     };
     let result = if meta.is_dir() {
@@ -164,13 +182,11 @@ pub(crate) async fn remove_manga_cbz_if_exists(
         tokio::fs::remove_file(path).await
     };
     match result {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(RemovalOutcome::Removed),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(RemovalOutcome::Missing),
         Err(error) => Err(anyhow::Error::new(error).context(format!("删除本地路径「{path}」失败"))),
     }
 }
-
-const STAGING_MANIFEST_NAME: &str = "manifest.json";
 
 type StagingManifest = BTreeMap<String, String>;
 
@@ -213,7 +229,7 @@ async fn write_staging_manifest(staging_dir: &Path, manifest: &StagingManifest) 
     let result = async {
         let bytes = serde_json::to_vec(manifest)?;
         tokio::fs::write(&temp, &bytes).await?;
-        replace_file(&temp, &path)?;
+        replace_file(&temp, &path).await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -255,6 +271,10 @@ async fn update_staging_manifest(
     }
 }
 
+fn manifest_flush_due(pending_pages: usize) -> bool {
+    pending_pages >= MANIFEST_FLUSH_THRESHOLD
+}
+
 enum DownloadJob {
     Plain { pid: i32, url: String },
     EncryptedBatch { key: Arc<str>, items: Vec<(i32, String)> },
@@ -279,10 +299,16 @@ async fn download_manga_chapter_inner(
     tokio::fs::create_dir_all(&series_dir)
         .await
         .with_context(|| format!("创建漫画目录失败: {}", series_dir.display()))?;
+    let staging_dir = series_dir.join(STAGING_ROOT_NAME).join(filenamify(&ep_id));
 
     let chapter_title = chapter_display_title(&video_model, &[&source_name, &series_name]);
     let is_special = video_model.episode_number.is_none();
-    let previous_cbz_path = video_model.path.clone();
+    let marker_previous = if is_special {
+        read_previous_cbz_marker(&staging_dir).await
+    } else {
+        None
+    };
+    let previous_cbz_path = resolve_previous_cbz_path(marker_previous, &video_model.path);
     let label = if is_special {
         allocate_special_label(
             manga_source.id,
@@ -298,10 +324,14 @@ async fn download_manga_chapter_inner(
         format!("{:04}", video_model.episode_number.unwrap_or_default())
     };
     let cbz_path = cbz_path_for(&series_dir, is_special, &series_name, &label, &chapter_title);
-    if is_special {
-        video_model.path = cbz_path.to_string_lossy().to_string();
-    }
     let cbz_string = cbz_path.to_string_lossy().to_string();
+    if is_special {
+        video_model.path = cbz_string.clone();
+        // 预写新路径后旧 CBZ 尚未清理: 把 previous 落到暂存目录, 保证首次失败重试仍能找到旧文件
+        if should_persist_previous_cbz(&previous_cbz_path, &cbz_path) {
+            write_previous_cbz_marker(&staging_dir, previous_cbz_path.trim()).await;
+        }
+    }
 
     let manga_context = MangaContext::new(cx.bili_client, &cx.config.credential);
     let (fetched, page_key) = fetch_chapter_pages(&ep_id, &manga_context)
@@ -309,7 +339,7 @@ async fn download_manga_chapter_inner(
         .with_context(|| format!("获取漫画章节 {ep_id} 的页面清单失败"))?;
     let page_total = fetched.len();
 
-    ensure_series_assets(&series_dir, &video_model, cx).await;
+    ensure_series_assets(&series_dir, &video_model, cx).await?;
     let page_models = reconcile_pages(&video_model, pages, page_total, cx.connection).await?;
 
     // 更新 single_page, 并把纯 0 的 download_status 规范化为 [7,7,7,7,0] (下标 4 仍为 0, 不影响外层失败计数)
@@ -335,10 +365,10 @@ async fn download_manga_chapter_inner(
         page_models: &page_models,
         fetched: &fetched,
     };
-    let staging_dir = series_dir.join(STAGING_ROOT_NAME).join(filenamify(&ep_id));
     tokio::fs::create_dir_all(&staging_dir)
         .await
         .with_context(|| format!("创建漫画暂存目录失败: {}", staging_dir.display()))?;
+    cleanup_stale_dec_files(&staging_dir).await;
 
     let concurrency = cx.config.concurrent_limit.page.max(1);
     let media_client = cx.bili_client.media_client().clone();
@@ -382,28 +412,35 @@ async fn download_manga_chapter_inner(
             None => pending.push((pid, page_info)),
         }
     }
-    persist_page_progress(&progress, &downloaded, &cbz_path, cx.connection, false).await?;
-    update_staging_manifest(&staging_dir, &mut staging_manifest, &fetched, &downloaded).await;
+    if !downloaded.is_empty() {
+        persist_page_progress(&progress, &downloaded, &cbz_path, cx.connection, false).await?;
+        update_staging_manifest(&staging_dir, &mut staging_manifest, &fetched, &downloaded).await;
+    }
 
     let page_key: Option<Arc<str>> = page_key.map(Arc::from);
     let jobs = build_download_jobs(&pending, page_key.as_deref())?;
-    let job_concurrency = concurrency.clamp(1, 4);
-    let (staging_ref, ctx_ref, client_ref) = (&staging_dir, &manga_context, &media_client);
-    let mut stream =
-        futures::stream::iter(jobs.into_iter().map(move |job| async move {
-            run_download_job(job, staging_ref, job_concurrency, client_ref, ctx_ref).await
-        }))
-        .buffer_unordered(concurrency);
+    let download_semaphore = Arc::new(Semaphore::new(concurrency));
+    let (staging_ref, ctx_ref, client_ref, sem_ref) =
+        (&staging_dir, &manga_context, &media_client, &download_semaphore);
+    let mut stream = futures::stream::iter(jobs.into_iter().map(move |job| {
+        let semaphore = Arc::clone(sem_ref);
+        async move { run_download_job(job, staging_ref, concurrency, client_ref, ctx_ref, semaphore).await }
+    }))
+    .buffer_unordered(concurrency);
 
     let mut failures: Vec<String> = Vec::new();
+    let mut manifest_pending: usize = 0;
     while let Some(results) = stream.next().await {
         let mut changed = false;
+        let mut dirty_pids: HashSet<i32> = HashSet::new();
         let mut risk_error: Option<anyhow::Error> = None;
         for (pid, result) in results {
             match result {
                 Ok(path) => {
                     downloaded.insert(pid, path);
                     changed = true;
+                    dirty_pids.insert(pid);
+                    manifest_pending += 1;
                 }
                 Err(error) if is_risk_control_error(&error) => {
                     if risk_error.is_none() {
@@ -413,18 +450,28 @@ async fn download_manga_chapter_inner(
                 Err(error) => failures.push(format!("第{pid}页: {error:#}")),
             }
         }
-        if changed || risk_error.is_some() {
-            persist_page_progress(&progress, &downloaded, &cbz_path, cx.connection, false).await?;
-        }
-        if changed {
+        if let Err(error) = persist_batch_progress_and_prioritize_risk(
+            &progress,
+            &downloaded,
+            &mut dirty_pids,
+            &cbz_path,
+            cx.connection,
+            risk_error,
+        )
+        .await
+        {
+            // 失败返回前刷新当前已完成页的指纹, 保证断点续传
             update_staging_manifest(&staging_dir, &mut staging_manifest, &fetched, &downloaded).await;
-        }
-        if let Some(error) = risk_error {
             return Err(error);
+        }
+        if changed && manifest_flush_due(manifest_pending) {
+            update_staging_manifest(&staging_dir, &mut staging_manifest, &fetched, &downloaded).await;
+            manifest_pending = 0;
         }
     }
 
     if !failures.is_empty() {
+        update_staging_manifest(&staging_dir, &mut staging_manifest, &fetched, &downloaded).await;
         return Err(anyhow!(
             "漫画「{source_name}」{label}有 {} 页下载失败: {}",
             failures.len(),
@@ -432,6 +479,7 @@ async fn download_manga_chapter_inner(
         ));
     }
     if downloaded.len() != page_total {
+        update_staging_manifest(&staging_dir, &mut staging_manifest, &fetched, &downloaded).await;
         bail!(
             "漫画「{source_name}」{label}下载页数不完整({}/{}), 暂不打包",
             downloaded.len(),
@@ -439,7 +487,7 @@ async fn download_manga_chapter_inner(
         );
     }
 
-    persist_page_progress(&progress, &downloaded, &cbz_path, cx.connection, false).await?;
+    // 最终打包前写一次完整 manifest; 若阈值已刷过则 merge 无变化不会重复写盘
     update_staging_manifest(&staging_dir, &mut staging_manifest, &fetched, &downloaded).await;
 
     let is_webtoon = fetched
@@ -486,6 +534,9 @@ async fn download_manga_chapter_inner(
         cx.connection,
     )
     .await;
+    if is_special {
+        remove_previous_cbz_marker(&staging_dir).await;
+    }
 
     video_model.path = cbz_string;
     video_model.download_status = i64::from(VideoStatus::from([STATUS_OK; 5]));
@@ -594,6 +645,20 @@ fn parse_sp_digits(text: &str) -> Option<(u32, usize)> {
     text[..digits_len].parse().ok().map(|n| (n, digits_len))
 }
 
+/// 从文本末尾的独立 token 解析 SP 标签 (要求 SP<digits> 完整占据末尾 token)
+fn trailing_special_label(text: &str) -> Option<String> {
+    let token = text.split_whitespace().next_back()?;
+    let digits = token.strip_prefix("SP")?;
+    let (number, len) = parse_sp_digits(digits)?;
+    (len == digits.len()).then(|| format!("SP{number:02}"))
+}
+
+/// 剥离末尾标题并要求标题前是空白/token 边界, 避免把 `SP12` 从 token 中间截断成 `SP1`
+fn strip_title_suffix_with_boundary<'a>(stem: &'a str, title: &str) -> Option<&'a str> {
+    let head = stem.strip_suffix(title)?;
+    (head.is_empty() || head.ends_with(char::is_whitespace)).then_some(head)
+}
+
 /// 从已分配的文件名中解析当前特典的 SP 标签 (用于重下时沿用原编号)
 fn existing_special_label(path: &str, series_name: &str, chapter_title: Option<&str>) -> Option<String> {
     if path.trim().is_empty() {
@@ -607,21 +672,24 @@ fn existing_special_label(path: &str, series_name: &str, chapter_title: Option<&
     {
         return Some(format!("SP{number:02}"));
     }
+    // 优先尝试从完整 stem 解析最后一个 token (无标题或标题未保留时)
+    if let Some(label) = trailing_special_label(stem) {
+        return Some(label);
+    }
     // 作品改名或旧文件名与当前系列名不同: 剥掉末尾标题后, 要求紧邻的最后一个 token 是 SP<digits>
     if let Some(title) = chapter_title.map(str::trim).filter(|t| !t.is_empty()) {
         let safe_title = filenamify(title);
-        let head = stem
-            .strip_suffix(title)
-            .or_else(|| (safe_title != title).then(|| stem.strip_suffix(&safe_title)).flatten())
-            .unwrap_or(stem);
-        if let Some(digits) = head
-            .split_whitespace()
-            .next_back()
-            .and_then(|token| token.strip_prefix("SP"))
-            && let Some((number, len)) = parse_sp_digits(digits)
-            && digits.len() == len
-        {
-            return Some(format!("SP{number:02}"));
+        let candidates = [
+            Some(title),
+            (safe_title != title && !safe_title.is_empty()).then_some(safe_title.as_str()),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            let Some(head) = strip_title_suffix_with_boundary(stem, candidate) else {
+                continue;
+            };
+            if let Some(label) = trailing_special_label(head) {
+                return Some(label);
+            }
         }
     }
     None
@@ -814,13 +882,70 @@ fn build_download_jobs(pending: &[(i32, &MangaPage)], page_key: Option<&str>) ->
     Ok(jobs)
 }
 
+async fn cleanup_stale_dec_files(staging_dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(staging_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let is_dec = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dec"));
+        if !is_dec {
+            continue;
+        }
+        if let Err(error) = tokio::fs::remove_file(&path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            debug!("清理漫画暂存解密临时文件失败: {} - {error}", path.display());
+        }
+    }
+}
+
+/// 单个下载任务需要占用的并发预算: plain 1 个, 加密批次为页数与总预算的较小值
+fn job_permit_count(job: &DownloadJob, concurrency: usize) -> usize {
+    match job {
+        DownloadJob::Plain { .. } => 1,
+        DownloadJob::EncryptedBatch { items, .. } => items.len().min(concurrency.max(1)),
+    }
+}
+
+fn encrypted_page_temp_path(staging_dir: &Path, pid: i32) -> PathBuf {
+    staging_dir.join(format!(".{pid:04}.{}.dec", uuid::Uuid::new_v4()))
+}
+
 async fn run_download_job(
     job: DownloadJob,
     staging_dir: &Path,
     concurrency: usize,
     media_client: &reqwest::Client,
     manga_context: &MangaContext<'_>,
+    semaphore: Arc<Semaphore>,
 ) -> Vec<(i32, Result<PathBuf>)> {
+    let permits = job_permit_count(&job, concurrency);
+    let Ok(permit_count) = u32::try_from(permits) else {
+        let message = "并发许可数量超出上限";
+        return match &job {
+            DownloadJob::Plain { pid, .. } => vec![(*pid, Err(anyhow!("第{pid}页{message}")))],
+            DownloadJob::EncryptedBatch { items, .. } => items
+                .iter()
+                .map(|(pid, _)| (*pid, Err(anyhow!("第{pid}页{message}"))))
+                .collect(),
+        };
+    };
+    let _permit = match semaphore.acquire_many_owned(permit_count).await {
+        Ok(permit) => permit,
+        Err(error) => {
+            return match &job {
+                DownloadJob::Plain { pid, .. } => vec![(*pid, Err(anyhow!("获取下载并发许可失败: {error}")))],
+                DownloadJob::EncryptedBatch { items, .. } => items
+                    .iter()
+                    .map(|(pid, _)| (*pid, Err(anyhow!("获取下载并发许可失败: {error}"))))
+                    .collect(),
+            };
+        }
+    };
     match job {
         DownloadJob::Plain { pid, url } => vec![(pid, download_plain_page(media_client, staging_dir, pid, &url).await)],
         DownloadJob::EncryptedBatch { key, items } => {
@@ -829,10 +954,11 @@ async fn run_download_job(
                 .map(|(pid, url)| EncryptedPageRequest {
                     url: url.clone(),
                     key: key.to_string(),
-                    out: staging_dir.join(format!("{pid:04}.dec")),
+                    out: encrypted_page_temp_path(staging_dir, *pid),
                 })
                 .collect();
-            match fetch_page_images(&requests, concurrency, manga_context).await {
+            // 传给 sidecar 的并发上限不超过实际持有的 permit 数
+            match fetch_page_images(&requests, permits, manga_context).await {
                 Ok(per_page_results) => {
                     let mut out = Vec::with_capacity(requests.len());
                     for ((pid, _), (request, page_result)) in items.iter().zip(requests.iter().zip(per_page_results)) {
@@ -847,31 +973,38 @@ async fn run_download_job(
                     }
                     out
                 }
-                Err(batch_err) => {
-                    let risk_control = is_risk_control_error(&batch_err);
-                    let batch_message = format!("{batch_err:#}");
-                    let mut out = Vec::with_capacity(requests.len());
-                    for ((pid, _), request) in items.iter().zip(requests.iter()) {
-                        // sidecar 整体失败前已写出的合法 .dec 直接抢救保留
-                        if is_valid_image_file(&request.out).await
-                            && let Ok(path) = finalize_decrypted_page(staging_dir, *pid, &request.out, "salvage").await
-                        {
-                            out.push((*pid, Ok(path)));
-                            continue;
-                        }
-                        let _ = tokio::fs::remove_file(&request.out).await;
-                        let error = if risk_control {
-                            anyhow!(BiliError::RiskControlOccurred(batch_message.clone()))
-                        } else {
-                            anyhow!("第{pid}页解密失败: {batch_message}")
-                        };
-                        out.push((*pid, Err(error)));
-                    }
-                    out
-                }
+                Err(batch_err) => salvage_encrypted_batch_failure(&items, &requests, staging_dir, &batch_err).await,
             }
         }
     }
+}
+
+/// 加密批次整体失败时只抢救本次请求各自唯一临时路径已写出的合法图片, 不复用遗留 `.dec`
+async fn salvage_encrypted_batch_failure(
+    items: &[(i32, String)],
+    requests: &[EncryptedPageRequest],
+    staging_dir: &Path,
+    batch_err: &anyhow::Error,
+) -> Vec<(i32, Result<PathBuf>)> {
+    let risk_control = is_risk_control_error(batch_err);
+    let batch_message = format!("{batch_err:#}");
+    let mut out = Vec::with_capacity(requests.len());
+    for ((pid, _), request) in items.iter().zip(requests.iter()) {
+        if is_valid_image_file(&request.out).await
+            && let Ok(path) = finalize_decrypted_page(staging_dir, *pid, &request.out, "salvage").await
+        {
+            out.push((*pid, Ok(path)));
+            continue;
+        }
+        let _ = tokio::fs::remove_file(&request.out).await;
+        let error = if risk_control {
+            anyhow!(BiliError::RiskControlOccurred(batch_message.clone()))
+        } else {
+            anyhow!("第{pid}页解密失败: {batch_message}")
+        };
+        out.push((*pid, Err(error)));
+    }
+    out
 }
 
 async fn download_plain_page(client: &reqwest::Client, staging_dir: &Path, pid: i32, url: &str) -> Result<PathBuf> {
@@ -897,7 +1030,7 @@ async fn download_plain_page(client: &reqwest::Client, staging_dir: &Path, pid: 
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(error).with_context(|| format!("写入分页失败: {}", temp.display()));
     }
-    if let Err(error) = replace_file(&temp, &target) {
+    if let Err(error) = replace_file(&temp, &target).await {
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(error).with_context(|| format!("重命名分页失败: {}", target.display()));
     }
@@ -907,31 +1040,65 @@ async fn download_plain_page(client: &reqwest::Client, staging_dir: &Path, pid: 
 
 async fn finalize_decrypted_page(staging_dir: &Path, pid: i32, dec_path: &Path, format: &str) -> Result<PathBuf> {
     let Some(actual_ext) = sniff_file_format(dec_path).await else {
+        let _ = tokio::fs::remove_file(dec_path).await;
         bail!(
             "第{pid}页解密输出不是有效图片(声明格式 {format}): {}",
             dec_path.display()
         );
     };
     let target = staging_dir.join(format!("{pid:04}.{actual_ext}"));
-    replace_file(dec_path, &target).with_context(|| format!("重命名解密分页失败: {}", target.display()))?;
+    if let Err(error) = replace_file(dec_path, &target).await {
+        let _ = tokio::fs::remove_file(dec_path).await;
+        return Err(error).with_context(|| format!("重命名解密分页失败: {}", target.display()));
+    }
     remove_sibling_page_files(staging_dir, pid, &target).await;
     Ok(target)
 }
 
-/// 替换文件: Unix 直接 rename 覆盖; Windows 若 rename 因目标存在失败, 先移走旧文件再替换并清理备份
-fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+fn replace_backup_path(to: &Path) -> PathBuf {
+    to.with_file_name(format!(
+        ".{}.{}.old",
+        to.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        uuid::Uuid::new_v4()
+    ))
+}
+
+/// 异步替换文件: 直接 rename; 目标已存在导致失败时移走旧目标再替换, 失败恢复备份并清理
+async fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match tokio::fs::rename(from, to).await {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            let backup = replace_backup_path(to);
+            match tokio::fs::rename(to, &backup).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(first_err),
+                Err(error) => return Err(error),
+            }
+            match tokio::fs::rename(from, to).await {
+                Ok(()) => {
+                    let _ = tokio::fs::remove_file(&backup).await;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = tokio::fs::rename(&backup, to).await;
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+/// 同步替换文件版本, 供 `spawn_blocking` 中的 CBZ 打包使用
+fn replace_file_sync(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(first_err) => {
-            if !to.exists() {
-                return Err(first_err);
+            let backup = replace_backup_path(to);
+            match std::fs::rename(to, &backup) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(first_err),
+                Err(error) => return Err(error),
             }
-            let backup = to.with_file_name(format!(
-                ".{}.{}.old",
-                to.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-                uuid::Uuid::new_v4()
-            ));
-            std::fs::rename(to, &backup)?;
             match std::fs::rename(from, to) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&backup);
@@ -956,35 +1123,69 @@ async fn remove_sibling_page_files(staging_dir: &Path, pid: i32, keep: &Path) {
 }
 
 async fn fetch_image_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
-    let response = client
-        .get(url)
-        .header(reqwest::header::REFERER, "https://manga.bilibili.com/")
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| format!("请求漫画图片失败: {}", short_url(url)))?;
-    let status = response.status();
-    if !status.is_success() {
-        if status.as_u16() == 412 {
-            bail!(BiliError::RiskControlOccurred(format!(
-                "漫画图片 CDN 返回 HTTP 412 ({})",
-                short_url(url)
-            )));
-        }
-        bail!("漫画图片 CDN 返回 {} ({})", status.as_u16(), short_url(url));
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .context("读取漫画图片响应失败")?;
-    if bytes.is_empty() {
-        bail!("漫画图片响应为空 ({})", short_url(url));
-    }
-    Ok(bytes.to_vec())
+    fetch_image_bytes_with_limits(client, url, MAX_IMAGE_BYTES, IMAGE_FETCH_TIMEOUT).await
 }
 
-async fn ensure_series_assets(series_dir: &Path, video_model: &video::Model, cx: DownloadContext<'_>) {
+async fn fetch_image_bytes_with_limits(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let short = short_url(url);
+    let fetch = async {
+        let response = client
+            .get(url)
+            .header(reqwest::header::REFERER, "https://manga.bilibili.com/")
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("请求漫画图片失败: {short}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            if status.as_u16() == 412 {
+                bail!(BiliError::RiskControlOccurred(format!(
+                    "漫画图片 CDN 返回 HTTP 412 ({short})"
+                )));
+            }
+            bail!("漫画图片 CDN 返回 {} ({short})", status.as_u16());
+        }
+        let declared = response.content_length();
+        if let Some(len) = declared
+            && len > max_bytes as u64
+        {
+            bail!("漫画图片响应过大({len} 字节, 上限 {max_bytes} 字节): {short}");
+        }
+        let capacity = declared
+            .map(|len| (len as usize).min(max_bytes).min(8 * 1024 * 1024))
+            .unwrap_or(0);
+        let mut bytes: Vec<u8> = Vec::with_capacity(capacity);
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(reqwest::Error::without_url)
+                .context("读取漫画图片响应失败")?;
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                bail!("漫画图片响应过大(超过上限 {max_bytes} 字节): {short}");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            bail!("漫画图片响应为空 ({short})");
+        }
+        Ok(bytes)
+    };
+    match tokio::time::timeout(timeout, fetch).await {
+        Ok(result) => result,
+        Err(_) => bail!(
+            "下载漫画图片超时(超过 {} 秒): {}",
+            timeout.as_secs_f64(),
+            short_url(url)
+        ),
+    }
+}
+
+async fn ensure_series_assets(series_dir: &Path, video_model: &video::Model, cx: DownloadContext<'_>) -> Result<()> {
     let nomedia = series_dir.join(".nomedia");
     if !tokio::fs::try_exists(&nomedia).await.unwrap_or(false)
         && let Err(error) = tokio::fs::write(&nomedia, b"").await
@@ -992,36 +1193,45 @@ async fn ensure_series_assets(series_dir: &Path, video_model: &video::Model, cx:
         debug!("写入 .nomedia 失败(不影响下载): {error}");
     }
     if cx.config.skip_option.no_poster || video_model.cover.trim().is_empty() {
-        return;
+        return Ok(());
     }
+    ensure_series_cover(series_dir, video_model.cover.trim(), cx.bili_client.media_client()).await
+}
+
+async fn ensure_series_cover(series_dir: &Path, cover_url: &str, media_client: &reqwest::Client) -> Result<()> {
     for ext in ["jpg", "jpeg", "png", "webp"] {
         if tokio::fs::try_exists(series_dir.join(format!("cover.{ext}")))
             .await
             .unwrap_or(false)
         {
-            return;
+            return Ok(());
         }
     }
-    let bytes = match fetch_image_bytes(cx.bili_client.media_client(), video_model.cover.trim()).await {
+    let bytes = match fetch_image_bytes(media_client, cover_url).await {
         Ok(bytes) => bytes,
+        Err(error) if is_risk_control_error(&error) => return Err(error),
         Err(error) => {
             debug!("下载漫画封面失败(不影响下载): {error:#}");
-            return;
+            return Ok(());
         }
     };
     let Some(ext) = sniff_image_ext(&bytes).filter(|ext| matches!(*ext, "jpg" | "png" | "webp")) else {
-        debug!(
-            "漫画封面不是 jpg/png/webp 图片, 跳过写盘: {}",
-            short_url(&video_model.cover)
-        );
-        return;
+        debug!("漫画封面不是 jpg/png/webp 图片, 跳过写盘: {}", short_url(cover_url));
+        return Ok(());
     };
     let cover = series_dir.join(format!("cover.{ext}"));
     let temp = series_dir.join(format!(".cover.{ext}.{}.tmp", uuid::Uuid::new_v4()));
-    if tokio::fs::write(&temp, &bytes).await.is_err() || replace_file(&temp, &cover).is_err() {
-        let _ = tokio::fs::remove_file(&temp).await;
-        debug!("写入漫画封面失败(不影响下载): {}", cover.display());
+    let write_result = async {
+        tokio::fs::write(&temp, &bytes).await?;
+        replace_file(&temp, &cover).await?;
+        Ok::<(), std::io::Error>(())
     }
+    .await;
+    if let Err(error) = write_result {
+        let _ = tokio::fs::remove_file(&temp).await;
+        debug!("写入漫画封面失败(不影响下载): {} - {error}", cover.display());
+    }
+    Ok(())
 }
 
 fn is_risk_control_error(error: &anyhow::Error) -> bool {
@@ -1044,6 +1254,27 @@ async fn persist_page_progress(
     connection: &DatabaseConnection,
     packaged: bool,
 ) -> Result<()> {
+    persist_page_progress_inner(progress, downloaded, None, cbz_path, connection, packaged).await
+}
+
+async fn persist_page_progress_incremental(
+    progress: &PageProgress<'_>,
+    downloaded: &HashMap<i32, PathBuf>,
+    dirty_pids: &HashSet<i32>,
+    cbz_path: &Path,
+    connection: &DatabaseConnection,
+) -> Result<()> {
+    persist_page_progress_inner(progress, downloaded, Some(dirty_pids), cbz_path, connection, false).await
+}
+
+async fn persist_page_progress_inner(
+    progress: &PageProgress<'_>,
+    downloaded: &HashMap<i32, PathBuf>,
+    only_pids: Option<&HashSet<i32>>,
+    cbz_path: &Path,
+    connection: &DatabaseConnection,
+    packaged: bool,
+) -> Result<()> {
     let PageProgress {
         video_id,
         page_models,
@@ -1055,6 +1286,11 @@ async fn persist_page_progress(
     let txn = connection.begin().await.context("开启漫画分页状态事务失败")?;
     for (index, page_info) in fetched.iter().enumerate() {
         let pid = index as i32 + 1;
+        if let Some(only_pids) = only_pids
+            && !only_pids.contains(&pid)
+        {
+            continue;
+        }
         let (Some(model), Some(path)) = (models_by_pid.get(&pid), downloaded.get(&pid)) else {
             continue;
         };
@@ -1090,6 +1326,36 @@ async fn persist_page_progress(
         .context("更新漫画章节完成状态失败")?;
     }
     txn.commit().await.context("提交漫画分页状态事务失败")
+}
+
+/// 保存本轮新完成分页的增量进度; 风控错误始终优先返回 (保存失败仅记录日志)
+async fn persist_batch_progress_and_prioritize_risk(
+    progress: &PageProgress<'_>,
+    downloaded: &HashMap<i32, PathBuf>,
+    dirty_pids: &mut HashSet<i32>,
+    cbz_path: &Path,
+    connection: &DatabaseConnection,
+    risk_error: Option<anyhow::Error>,
+) -> Result<()> {
+    if dirty_pids.is_empty() {
+        return match risk_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        };
+    }
+    let persist_result =
+        persist_page_progress_incremental(progress, downloaded, dirty_pids, cbz_path, connection).await;
+    if let Some(error) = risk_error {
+        if let Err(persist_error) = persist_result {
+            warn!("风控中止时保存漫画分页进度失败(忽略): {persist_error:#}");
+        } else {
+            dirty_pids.clear();
+        }
+        return Err(error);
+    }
+    persist_result?;
+    dirty_pids.clear();
+    Ok(())
 }
 
 struct ComicInfoFlags {
@@ -1190,13 +1456,62 @@ fn write_cbz(path: &Path, entries: &[(String, PathBuf)]) -> Result<()> {
         let mut writer = zip.finish().context("完成 CBZ 写入失败")?;
         writer.flush().context("刷新 CBZ 写入失败")?;
         drop(writer);
-        replace_file(&temp, path).with_context(|| format!("重命名 CBZ 失败: {}", path.display()))?;
+        replace_file_sync(&temp, path).with_context(|| format!("重命名 CBZ 失败: {}", path.display()))?;
         Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
     result
+}
+
+fn resolve_previous_cbz_path(marker: Option<String>, current_path: &str) -> String {
+    match marker {
+        Some(previous) if !previous.trim().is_empty() => previous.trim().to_string(),
+        _ => current_path.to_string(),
+    }
+}
+
+fn should_persist_previous_cbz(previous: &str, new_cbz_path: &Path) -> bool {
+    let previous = previous.trim();
+    !previous.is_empty() && Path::new(previous) != new_cbz_path
+}
+
+async fn read_previous_cbz_marker(staging_dir: &Path) -> Option<String> {
+    let path = staging_dir.join(PREVIOUS_CBZ_MARKER_NAME);
+    match tokio::fs::read_to_string(&path).await {
+        Ok(content) => {
+            let content = content.trim();
+            (!content.is_empty()).then(|| content.to_string())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            debug!("读取漫画旧 CBZ 标记失败, 忽略: {} - {error}", path.display());
+            None
+        }
+    }
+}
+
+async fn write_previous_cbz_marker(staging_dir: &Path, previous: &str) {
+    let path = staging_dir.join(PREVIOUS_CBZ_MARKER_NAME);
+    let result = async {
+        tokio::fs::create_dir_all(staging_dir).await?;
+        tokio::fs::write(&path, previous.as_bytes()).await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        warn!("写入漫画旧 CBZ 标记失败(不影响下载): {} - {error}", path.display());
+    }
+}
+
+async fn remove_previous_cbz_marker(staging_dir: &Path) {
+    let path = staging_dir.join(PREVIOUS_CBZ_MARKER_NAME);
+    if let Err(error) = tokio::fs::remove_file(&path).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        debug!("删除漫画旧 CBZ 标记失败: {} - {error}", path.display());
+    }
 }
 
 async fn cleanup_previous_chapter(
@@ -1570,6 +1885,23 @@ mod tests {
             Some("SP03")
         );
         assert_eq!(existing_special_label("/a/测试作品 SP01X.cbz", "测试作品", None), None);
+        // 标题后缀必须位于空白/token 边界, 不能从 SP12 token 中间截断
+        assert_eq!(
+            existing_special_label("/a/旧作品名 SP12 2.cbz", "新作品名", Some("2 2")),
+            None
+        );
+        assert_eq!(
+            existing_special_label("/a/旧作品名 SP12 我的标题.cbz", "新作品名", Some("我的标题")).as_deref(),
+            Some("SP12")
+        );
+        assert_eq!(
+            existing_special_label("/a/旧作品名 SP12 a_b.cbz", "新作品名", Some("a/b")).as_deref(),
+            Some("SP12")
+        );
+        assert_eq!(
+            existing_special_label("/a/旧作品名 SP12.cbz", "新作品名", None).as_deref(),
+            Some("SP12")
+        );
 
         db.close().await.unwrap();
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1653,6 +1985,30 @@ mod tests {
         let unfilled = insert_test_video(&db, manga_model.id, "7001", Some(1), None, 0).await;
         let out = download_manga_chapter(unfilled, Vec::new(), make_cx()).await.unwrap();
         assert_eq!((out.download_status, out.single_page), (0, None));
+
+        // 已填充但发布时间在未来: 直接返回, 不修改状态, 不进入下载/不消耗重试
+        let future_raw = 0;
+        let future = insert_test_video(&db, manga_model.id, "7004", Some(4), Some(false), future_raw).await;
+        let future_pubtime = (chrono::Utc::now() + chrono::Duration::days(1)).naive_utc();
+        video::ActiveModel {
+            id: Unchanged(future.id),
+            pubtime: Set(future_pubtime),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
+        let future = video::Entity::find_by_id(future.id).one(&db).await.unwrap().unwrap();
+        let out_future = download_manga_chapter(future, Vec::new(), make_cx()).await.unwrap();
+        assert_eq!(out_future.download_status, future_raw);
+        assert_eq!(out_future.single_page, Some(false));
+        let future_db = video::Entity::find_by_id(out_future.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(future_db.download_status, future_raw);
+        assert!(!dir.join(STAGING_ROOT_NAME).exists());
 
         // 已填充但下标 4 已达 MAX_RETRY: 规范化后早退, 不创建目录不发网络请求
         let exhausted_raw = i64::from(VideoStatus::from(chapter_values(4)));
@@ -1844,28 +2200,40 @@ mod tests {
         let (dir, db) = setup_test_db("remove-cbz").await;
         let manga = insert_test_manga(&db, &dir, 505).await;
 
-        // 空路径与不存在路径均视为成功
-        remove_manga_cbz_if_exists("   ", Some(1), &db).await.unwrap();
+        // 空路径与不存在路径均视为成功且返回 Missing
+        assert_eq!(
+            remove_manga_cbz_if_exists("   ", Some(1), &db).await.unwrap(),
+            RemovalOutcome::Missing
+        );
         let missing = dir.join("missing.cbz");
-        remove_manga_cbz_if_exists(&missing.to_string_lossy(), None, &db)
-            .await
-            .unwrap();
+        assert_eq!(
+            remove_manga_cbz_if_exists(&missing.to_string_lossy(), None, &db)
+                .await
+                .unwrap(),
+            RemovalOutcome::Missing
+        );
 
         // 存在文件 -> 删除
         let file = dir.join("file.cbz");
         tokio::fs::write(&file, b"x").await.unwrap();
-        remove_manga_cbz_if_exists(&file.to_string_lossy(), None, &db)
-            .await
-            .unwrap();
+        assert_eq!(
+            remove_manga_cbz_if_exists(&file.to_string_lossy(), None, &db)
+                .await
+                .unwrap(),
+            RemovalOutcome::Removed
+        );
         assert!(!file.exists());
 
         // 存在目录 -> 递归删除
         let subdir = dir.join("chapter-dir");
         tokio::fs::create_dir_all(&subdir).await.unwrap();
         tokio::fs::write(subdir.join("0001.jpg"), b"x").await.unwrap();
-        remove_manga_cbz_if_exists(&subdir.to_string_lossy(), None, &db)
-            .await
-            .unwrap();
+        assert_eq!(
+            remove_manga_cbz_if_exists(&subdir.to_string_lossy(), None, &db)
+                .await
+                .unwrap(),
+            RemovalOutcome::Removed
+        );
         assert!(!subdir.exists());
 
         // 仍被其它 video 行引用时保留文件, 排除该行后才真正删除
@@ -1873,15 +2241,24 @@ mod tests {
         tokio::fs::write(&shared, b"shared").await.unwrap();
         let shared_str = shared.to_string_lossy().to_string();
         let owner_id = insert_video_with_path(&db, manga.id, "8101", &shared_str).await;
-        remove_manga_cbz_if_exists(&shared_str, None, &db).await.unwrap();
+        assert_eq!(
+            remove_manga_cbz_if_exists(&shared_str, None, &db).await.unwrap(),
+            RemovalOutcome::SkippedShared
+        );
         assert!(shared.exists(), "referenced path must be kept");
-        remove_manga_cbz_if_exists(&shared_str, Some(owner_id + 1), &db)
-            .await
-            .unwrap();
+        assert_eq!(
+            remove_manga_cbz_if_exists(&shared_str, Some(owner_id + 1), &db)
+                .await
+                .unwrap(),
+            RemovalOutcome::SkippedShared
+        );
         assert!(shared.exists(), "other rows still reference the path");
-        remove_manga_cbz_if_exists(&shared_str, Some(owner_id), &db)
-            .await
-            .unwrap();
+        assert_eq!(
+            remove_manga_cbz_if_exists(&shared_str, Some(owner_id), &db)
+                .await
+                .unwrap(),
+            RemovalOutcome::Removed
+        );
         assert!(!shared.exists(), "last reference released, file should be removed");
 
         db.close().await.unwrap();
@@ -1990,6 +2367,467 @@ mod tests {
         cleanup_previous_chapter(&old_str, &dir, &keep_cbz, current_id, &db).await;
 
         db.close().await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn download_job_permit_budget_respects_semaphore() {
+        let plain = DownloadJob::Plain {
+            pid: 1,
+            url: "u1".into(),
+        };
+        let batch16 = DownloadJob::EncryptedBatch {
+            key: Arc::from("k"),
+            items: (1..=16).map(|i| (i, format!("u{i}"))).collect(),
+        };
+        let batch1 = DownloadJob::EncryptedBatch {
+            key: Arc::from("k"),
+            items: vec![(1, "u1".into())],
+        };
+        assert_eq!(job_permit_count(&plain, 2), 1);
+        assert_eq!(job_permit_count(&batch16, 2), 2);
+        assert_eq!(job_permit_count(&batch16, 4), 4);
+        assert_eq!(job_permit_count(&batch1, 4), 1);
+
+        // concurrency=2 时大加密批次独占 2 个 permit, 其余任务需等待
+        let sem = Arc::new(Semaphore::new(2));
+        let first = sem
+            .clone()
+            .acquire_many_owned(job_permit_count(&batch16, 2) as u32)
+            .await
+            .unwrap();
+        assert_eq!(sem.available_permits(), 0);
+        assert!(
+            sem.clone()
+                .try_acquire_many_owned(job_permit_count(&batch1, 2) as u32)
+                .is_err()
+        );
+        drop(first);
+        // plain + 单页加密批次可按预算并行
+        let plain_guard = sem
+            .clone()
+            .acquire_many_owned(job_permit_count(&plain, 2) as u32)
+            .await
+            .unwrap();
+        let small_guard = sem
+            .clone()
+            .try_acquire_many_owned(job_permit_count(&batch1, 2) as u32)
+            .unwrap();
+        assert_eq!(sem.available_permits(), 0);
+        drop((plain_guard, small_guard));
+        assert_eq!(sem.available_permits(), 2);
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bili-sync-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn stale_dec_cleanup_and_salvage_only_current_attempt() {
+        let dir = temp_test_dir("stale-dec");
+        let stale = dir.join("0001.dec");
+        let old_attempt = dir.join(format!(".0001.{}.dec", uuid::Uuid::new_v4()));
+        let keep = dir.join("0001.jpg");
+        tokio::fs::write(&stale, b"\xff\xd8\xff\xdbSTALE").await.unwrap();
+        tokio::fs::write(&old_attempt, b"\xff\xd8\xff\xdbOLD").await.unwrap();
+        tokio::fs::write(&keep, b"\xff\xd8\xff\xdbKEEP").await.unwrap();
+
+        cleanup_stale_dec_files(&dir).await;
+        assert!(!stale.exists());
+        assert!(!old_attempt.exists());
+        assert!(keep.exists());
+
+        // 预置 stale 0001.dec, 但本次请求唯一临时路径不存在: 不得被 salvage 当当前页
+        tokio::fs::write(&stale, b"\xff\xd8\xff\xdbSTALE").await.unwrap();
+        let request_out = encrypted_page_temp_path(&dir, 1);
+        assert_ne!(request_out, stale);
+        let items = vec![(1, "u1".to_string())];
+        let requests = vec![EncryptedPageRequest {
+            url: "u1".into(),
+            key: "key".into(),
+            out: request_out.clone(),
+        }];
+        let results = salvage_encrypted_batch_failure(&items, &requests, &dir, &anyhow!("batch failed")).await;
+        assert!(results[0].1.is_err());
+        assert!(stale.exists(), "stale dec must not be consumed");
+        assert_eq!(tokio::fs::read(&keep).await.unwrap(), b"\xff\xd8\xff\xdbKEEP");
+
+        // 当前 attempt 临时文件有效时正常 salvage 并完成重命名
+        tokio::fs::write(&request_out, b"\xff\xd8\xff\xdbCURRENT")
+            .await
+            .unwrap();
+        let results = salvage_encrypted_batch_failure(&items, &requests, &dir, &anyhow!("batch failed")).await;
+        assert!(results[0].1.is_ok());
+        assert!(!request_out.exists());
+        assert_eq!(tokio::fs::read(&keep).await.unwrap(), b"\xff\xd8\xff\xdbCURRENT");
+
+        // 风控批次错误保持 BiliError::RiskControlOccurred 分类
+        let risk = anyhow!(BiliError::RiskControlOccurred("412".into()));
+        let results = salvage_encrypted_batch_failure(&items, &requests, &dir, &risk).await;
+        assert!(is_risk_control_error(results[0].1.as_ref().err().unwrap()));
+
+        // finalize 失败时清理非法临时文件
+        let invalid = encrypted_page_temp_path(&dir, 2);
+        tokio::fs::write(&invalid, b"not-an-image").await.unwrap();
+        let err = finalize_decrypted_page(&dir, 2, &invalid, "jpeg").await.unwrap_err();
+        assert!(format!("{err:#}").contains("不是有效图片"));
+        assert!(!invalid.exists());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn risk_error_takes_priority_over_persist_failure() {
+        let (dir, db) = setup_test_db("risk-priority").await;
+        let manga = insert_test_manga(&db, &dir, 707).await;
+        let vm = insert_test_video(&db, manga.id, "8301", None, Some(false), 4095).await;
+        let models = reconcile_pages(&vm, Vec::new(), 1, &db).await.unwrap();
+        let fetched = vec![MangaPage {
+            url: "u1".into(),
+            width: None,
+            height: None,
+            encrypted: false,
+        }];
+        let staging = dir.join("staging");
+        tokio::fs::create_dir_all(&staging).await.unwrap();
+        let page_path = staging.join("0001.jpg");
+        tokio::fs::write(&page_path, b"\xff\xd8\xff\xdbDATA").await.unwrap();
+        let mut downloaded = HashMap::new();
+        downloaded.insert(1, page_path);
+        let progress = PageProgress {
+            video_id: vm.id,
+            page_models: &models,
+            fetched: &fetched,
+        };
+        let cbz = dir.join("x.cbz");
+        let make_risk = || anyhow!(BiliError::RiskControlOccurred("412".into()));
+
+        // 正常路径: 增量持久化成功并清空 dirty set
+        let mut dirty = HashSet::from([1]);
+        persist_batch_progress_and_prioritize_risk(&progress, &downloaded, &mut dirty, &cbz, &db, None)
+            .await
+            .unwrap();
+        assert!(dirty.is_empty());
+
+        // 关闭连接池模拟 DB 写入失败
+        let closed = db.clone();
+        closed.close().await.unwrap();
+
+        // dirty 为空 + 风控: 不开启事务, 直接返回风控错误
+        let mut empty_dirty = HashSet::new();
+        let err = persist_batch_progress_and_prioritize_risk(
+            &progress,
+            &downloaded,
+            &mut empty_dirty,
+            &cbz,
+            &db,
+            Some(make_risk()),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_risk_control_error(&err));
+
+        // dirty 非空 + 风控 + DB 失败: DB 失败不得覆盖风控错误
+        let mut dirty = HashSet::from([1]);
+        let err = persist_batch_progress_and_prioritize_risk(
+            &progress,
+            &downloaded,
+            &mut dirty,
+            &cbz,
+            &db,
+            Some(make_risk()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            is_risk_control_error(&err),
+            "DB failure must not override risk control error: {err:#}"
+        );
+        assert!(!dirty.is_empty());
+
+        // 无风控 + DB 失败: 仍向上返回 DB 错误
+        let mut dirty = HashSet::from([1]);
+        let err = persist_batch_progress_and_prioritize_risk(&progress, &downloaded, &mut dirty, &cbz, &db, None)
+            .await
+            .unwrap_err();
+        assert!(!is_risk_control_error(&err));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn incremental_progress_updates_only_dirty_pages_and_manifest_threshold() {
+        assert_eq!(MANIFEST_FLUSH_THRESHOLD, 16);
+        assert!(!manifest_flush_due(0));
+        assert!(!manifest_flush_due(15));
+        assert!(manifest_flush_due(16));
+        assert!(manifest_flush_due(17));
+
+        let (dir, db) = setup_test_db("persist-dirty").await;
+        let manga = insert_test_manga(&db, &dir, 708).await;
+        let vm = insert_test_video(&db, manga.id, "8302", None, Some(false), 4095).await;
+        let models = reconcile_pages(&vm, Vec::new(), 3, &db).await.unwrap();
+        let staging = dir.join("staging");
+        tokio::fs::create_dir_all(&staging).await.unwrap();
+        let p1 = staging.join("0001.jpg");
+        let p2 = staging.join("0002.jpg");
+        tokio::fs::write(&p1, b"\xff\xd8\xff\xdbA").await.unwrap();
+        tokio::fs::write(&p2, b"\xff\xd8\xff\xdbB").await.unwrap();
+        let fetched: Vec<MangaPage> = (1..=3)
+            .map(|i| MangaPage {
+                url: format!("u{i}"),
+                width: None,
+                height: None,
+                encrypted: false,
+            })
+            .collect();
+        let mut downloaded = HashMap::new();
+        downloaded.insert(1, p1);
+        downloaded.insert(2, p2);
+        let progress = PageProgress {
+            video_id: vm.id,
+            page_models: &models,
+            fetched: &fetched,
+        };
+        let cbz = dir.join("x.cbz");
+
+        persist_page_progress_incremental(&progress, &downloaded, &HashSet::from([2]), &cbz, &db)
+            .await
+            .unwrap();
+        let rows = page::Entity::find()
+            .filter(page::Column::VideoId.eq(vm.id))
+            .all(&db)
+            .await
+            .unwrap();
+        let status_of = |pid: i32| rows.iter().find(|m| m.pid == pid).map(|m| m.download_status).unwrap();
+        let ok = i64::from(PageStatus::from([STATUS_OK; 5]));
+        assert_eq!(status_of(1), 0);
+        assert_eq!(status_of(2), ok);
+        assert_eq!(status_of(3), 0);
+
+        persist_page_progress_incremental(&progress, &downloaded, &HashSet::from([1]), &cbz, &db)
+            .await
+            .unwrap();
+        let rows = page::Entity::find()
+            .filter(page::Column::VideoId.eq(vm.id))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows.iter().find(|m| m.pid == 1).unwrap().download_status, ok);
+        assert_eq!(rows.iter().find(|m| m.pid == 3).unwrap().download_status, 0);
+
+        db.close().await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn previous_cbz_marker_roundtrip_and_retry_selection() {
+        let dir = temp_test_dir("prev-marker");
+        let staging = dir.join(STAGING_ROOT_NAME).join("ep-marker");
+        assert_eq!(read_previous_cbz_marker(&staging).await, None);
+
+        let old = dir.join("旧作品名 SP12 2.cbz");
+        let new = dir.join("新作品名 SP12 2 2.cbz");
+        let old_str = old.to_string_lossy().to_string();
+        let new_str = new.to_string_lossy().to_string();
+        assert!(should_persist_previous_cbz(&old_str, &new));
+        assert!(!should_persist_previous_cbz("   ", &new));
+        assert!(!should_persist_previous_cbz(&new_str, &new));
+
+        write_previous_cbz_marker(&staging, &old_str).await;
+        assert_eq!(
+            read_previous_cbz_marker(&staging).await.as_deref(),
+            Some(old_str.as_str())
+        );
+        // 重试时 DB 中 path 已是新路径, marker 优先给出旧 CBZ 路径
+        assert_eq!(
+            resolve_previous_cbz_path(read_previous_cbz_marker(&staging).await, &new_str),
+            old_str
+        );
+
+        // 空 markdown 文件降级为当前 path
+        tokio::fs::write(staging.join(PREVIOUS_CBZ_MARKER_NAME), b"  \n")
+            .await
+            .unwrap();
+        assert_eq!(read_previous_cbz_marker(&staging).await, None);
+        assert_eq!(
+            resolve_previous_cbz_path(read_previous_cbz_marker(&staging).await, &new_str),
+            new_str
+        );
+
+        // 成功后删除标记
+        write_previous_cbz_marker(&staging, &old_str).await;
+        remove_previous_cbz_marker(&staging).await;
+        assert_eq!(read_previous_cbz_marker(&staging).await, None);
+
+        // cleanup_staging_dir 会连同标记一起清理
+        write_previous_cbz_marker(&staging, &old_str).await;
+        cleanup_staging_dir(&dir, "ep-marker").await;
+        assert!(!staging.exists());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    fn local_http_client() -> reqwest::Client {
+        // 复用 Client::try_new 的 rustls provider 初始化(不触发 VersionedConfig/ARGS), 避免 Once 冲突
+        let _ = crate::bilibili::Client::try_new().expect("init rustls crypto provider");
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    fn raw_http_response(status_line: &str, extra_headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut response = format!("HTTP/1.1 {status_line}\r\n{extra_headers}Connection: close\r\n\r\n").into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    async fn spawn_raw_http_server(response: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &response).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+            }
+        });
+        (format!("http://{addr}/image"), handle)
+    }
+
+    async fn spawn_delayed_http_server(delay: Duration) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                tokio::time::sleep(delay).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+                )
+                .await;
+            }
+        });
+        (format!("http://{addr}/slow"), handle)
+    }
+
+    #[tokio::test]
+    async fn fetch_image_bytes_enforces_limits_timeout_and_risk_classification() {
+        let client = local_http_client();
+        assert_eq!(MAX_IMAGE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(IMAGE_FETCH_TIMEOUT, Duration::from_secs(180));
+
+        // Content-Length 超限
+        let response = raw_http_response("200 OK", "Content-Length: 11\r\n", b"01234567890");
+        let (url, _handle) = spawn_raw_http_server(response).await;
+        let err = fetch_image_bytes_with_limits(&client, &url, 10, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("过大") && message.contains("/image"));
+
+        // 无 Content-Length 的流式响应按累积字节数超限
+        let chunked = raw_http_response(
+            "200 OK",
+            "Transfer-Encoding: chunked\r\n",
+            b"b\r\n01234567890\r\n0\r\n\r\n",
+        );
+        let (url, _handle) = spawn_raw_http_server(chunked).await;
+        let err = fetch_image_bytes_with_limits(&client, &url, 10, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("过大"));
+
+        // 正常读取与空响应
+        let response = raw_http_response("200 OK", "Content-Length: 4\r\n", b"DATA");
+        let (url, _handle) = spawn_raw_http_server(response).await;
+        let bytes = fetch_image_bytes_with_limits(&client, &url, 4, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"DATA");
+        let response = raw_http_response("200 OK", "Content-Length: 0\r\n", b"");
+        let (url, _handle) = spawn_raw_http_server(response).await;
+        let err = fetch_image_bytes_with_limits(&client, &url, 4, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("为空"));
+
+        // 412 归类为风控错误且错误信息脱敏 query
+        let response = raw_http_response("412 Precondition Failed", "Content-Length: 0\r\n", b"");
+        let (url, _handle) = spawn_raw_http_server(response).await;
+        let secret_url = format!("{url}?token=super-secret");
+        let err = fetch_image_bytes_with_limits(&client, &secret_url, MAX_IMAGE_BYTES, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(is_risk_control_error(&err));
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("/image"));
+        assert!(!rendered.contains("super-secret"));
+
+        // 总超时
+        let (url, handle) = spawn_delayed_http_server(Duration::from_millis(500)).await;
+        let err = fetch_image_bytes_with_limits(&client, &url, MAX_IMAGE_BYTES, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("超时"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ensure_series_cover_propagates_risk_and_ignores_other_errors() {
+        let client = local_http_client();
+
+        // 412 风控错误必须向上传播
+        let dir = temp_test_dir("cover-risk");
+        let response = raw_http_response("412 Precondition Failed", "Content-Length: 0\r\n", b"");
+        let (url, _handle) = spawn_raw_http_server(response).await;
+        let err = ensure_series_cover(&dir, &url, &client).await.unwrap_err();
+        assert!(is_risk_control_error(&err));
+        assert!(!dir.join("cover.jpg").exists());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+
+        // 普通 HTTP 错误忽略
+        let dir = temp_test_dir("cover-500");
+        let response = raw_http_response("500 Internal Server Error", "Content-Length: 3\r\n", b"err");
+        let (url, _handle) = spawn_raw_http_server(response).await;
+        ensure_series_cover(&dir, &url, &client).await.unwrap();
+        assert!(!dir.join("cover.jpg").exists());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+
+        // 有效封面正常写盘
+        let dir = temp_test_dir("cover-ok");
+        let response = raw_http_response("200 OK", "Content-Length: 7\r\n", b"\xff\xd8\xff\xdbIMG");
+        let (url, _handle) = spawn_raw_http_server(response).await;
+        ensure_series_cover(&dir, &url, &client).await.unwrap();
+        assert_eq!(
+            tokio::fs::read(dir.join("cover.jpg")).await.unwrap(),
+            b"\xff\xd8\xff\xdbIMG"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn replace_file_async_and_sync_overwrite_target() {
+        let dir = temp_test_dir("replace");
+        let from = dir.join("from.tmp");
+        let to = dir.join("to.cbz");
+        tokio::fs::write(&from, b"new").await.unwrap();
+        tokio::fs::write(&to, b"old").await.unwrap();
+        replace_file(&from, &to).await.unwrap();
+        assert_eq!(tokio::fs::read(&to).await.unwrap(), b"new");
+        assert!(!from.exists());
+
+        let missing = dir.join("missing");
+        assert!(replace_file(&missing, &to).await.is_err());
+        assert_eq!(tokio::fs::read(&to).await.unwrap(), b"new");
+
+        let from2 = dir.join("from2.tmp");
+        tokio::fs::write(&from2, b"sync").await.unwrap();
+        replace_file_sync(&from2, &to).unwrap();
+        assert_eq!(tokio::fs::read(&to).await.unwrap(), b"sync");
+        assert!(!from2.exists());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
