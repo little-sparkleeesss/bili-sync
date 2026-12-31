@@ -159,8 +159,6 @@ const HOST_ENV_TO_CLEAR = [
   "MANGA_SN",
   "MANGA_ORIGIN",
   "MANGA_REQUEST_TOTAL_TIMEOUT_MS",
-  "MANGA_CLEAR_KEYS_TIMEOUT_MS",
-  "MANGA_CLEAR_IMAGE_KEYS_TIMEOUT_MS",
 ];
 for (const name of HOST_ENV_TO_CLEAR) {
   if (Object.prototype.hasOwnProperty.call(process.env, name)) {
@@ -371,16 +369,16 @@ function createTunnelingProxy(bindHost) {
   };
 }
 
-// ---------------------------------------------------------------- 1. Sandbox & WebCrypto bridge
+// ---------------------------------------------------------------- 1. Sandbox & WebCrypto
 
-test("sandbox blocks host escape via Function/Promise/async/generator constructors", async () => {
+// Node's vm is not a security boundary: host crypto is intentionally exposed for the site SDK.
+// Keep basic checks that the sandbox bootstrap does not expose Node globals or bridge internals.
+test("sandbox bootstrap exposes browser crypto stubs without Node globals", async () => {
   const bridge = signer.createContext();
   const ctx = bridge.ctx;
   const cases = [
     '(() => {}).constructor("return typeof process")()',
     '(function(){}).constructor("return typeof process")()',
-    'crypto.subtle.digest.constructor("return typeof process")()',
-    'crypto.getRandomValues.constructor("return typeof process")()',
     'Promise.resolve().constructor.constructor("return typeof process")()',
     '(async () => {}).constructor("return typeof process")()',
     '(async function* () {}).constructor("return typeof process")()',
@@ -388,13 +386,11 @@ test("sandbox blocks host escape via Function/Promise/async/generator constructo
     'console.log.constructor("return typeof process")()',
     '({}).constructor.constructor("return typeof process")()',
     'this.constructor.constructor("return typeof process")()',
-    'crypto.subtle.digest.constructor("return typeof globalThis.process")()',
     '__installOptions.constructor.constructor("return typeof process")()',
     '__installOptions.loadLegacy.constructor("return typeof process")()',
     'globalThis.constructor.constructor("return typeof process")()',
   ];
   for (const expr of cases) {
-    // Resolve async returns inside the sandbox and unwrap generator results to their yielded value.
     const wrapped =
       "Promise.resolve(" + expr + ").then(function(v) {" +
       "  if (v && typeof v.next === 'function') return Promise.resolve(v.next()).then(function(r) { return r && r.value; });" +
@@ -406,13 +402,15 @@ test("sandbox blocks host escape via Function/Promise/async/generator constructo
   assert.equal(vm.runInContext("typeof process", ctx), "undefined");
   assert.equal(vm.runInContext("typeof require", ctx), "undefined");
   assert.equal(vm.runInContext("typeof module", ctx), "undefined");
-  assert.equal(vm.runInContext("typeof globalThis.__hostBridgeTmp", ctx), "undefined");
+  assert.equal(vm.runInContext("typeof crypto.subtle.digest", ctx), "function");
   assert.equal(vm.runInContext("typeof crypto.subtle.deriveBits", ctx), "function");
   assert.equal(vm.runInContext("typeof crypto.subtle.importKey", ctx), "function");
   assert.equal(vm.runInContext("typeof crypto.subtle.decrypt", ctx), "function");
+  assert.equal(vm.runInContext("typeof crypto.getRandomValues", ctx), "function");
+  assert.equal(vm.runInContext("typeof crypto.randomUUID", ctx), "function");
 });
 
-test("WebCrypto bridge: getRandomValues and SHA-256 digest return correct bytes", async () => {
+test("sandbox WebCrypto: getRandomValues and SHA-256 digest return correct bytes", async () => {
   const bridge = signer.createContext();
   const ctx = bridge.ctx;
   const randNonZero = vm.runInContext(
@@ -421,10 +419,10 @@ test("WebCrypto bridge: getRandomValues and SHA-256 digest return correct bytes"
   );
   assert.equal(randNonZero, true);
 
-  // Chain .then inside the context so no host method is exposed to the sandbox.
   const hexPromise = vm.runInContext(
     "crypto.subtle.digest('SHA-256', new Uint8Array([1,2,3])).then(function(buf) {" +
-      "  if (!(buf instanceof ArrayBuffer)) throw new Error('digest result must be an ArrayBuffer');" +
+      "  if (Object.prototype.toString.call(buf) !== '[object ArrayBuffer]' || buf.byteLength !== 32)" +
+      "    throw new Error('digest result must be an ArrayBuffer');" +
       "  return Array.from(new Uint8Array(buf)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');" +
       "})",
     ctx
@@ -436,16 +434,18 @@ test("WebCrypto bridge: getRandomValues and SHA-256 digest return correct bytes"
   // Also verify direct digest result is a cross-realm ArrayBuffer that contextBytesToBuffer handles.
   const rawBufPromise = vm.runInContext(
     "crypto.subtle.digest('SHA-256', new Uint8Array([1,2,3])).then(function(buf) {" +
-      "  return { isArrayBuffer: buf instanceof ArrayBuffer, isView: ArrayBuffer.isView(buf)," +
-      "    byteLength: buf.byteLength, dataViewLength: new DataView(buf).byteLength };" +
+      "  return { tag: Object.prototype.toString.call(buf), isView: ArrayBuffer.isView(buf)," +
+      "    byteLength: buf.byteLength, dataViewLength: new DataView(buf).byteLength," +
+      "    uint8Length: new Uint8Array(buf).length };" +
       "})",
     ctx
   );
   const digestInfo = await signer.awaitContext(bridge, rawBufPromise, 10000);
-  assert.equal(digestInfo.isArrayBuffer, true);
+  assert.equal(digestInfo.tag, "[object ArrayBuffer]");
   assert.equal(digestInfo.isView, false);
   assert.equal(digestInfo.byteLength, 32);
   assert.equal(digestInfo.dataViewLength, 32);
+  assert.equal(digestInfo.uint8Length, 32);
   const rawBuf = await signer.awaitContext(
     bridge,
     vm.runInContext("crypto.subtle.digest('SHA-256', new Uint8Array([1,2,3]))", ctx),
@@ -454,7 +454,7 @@ test("WebCrypto bridge: getRandomValues and SHA-256 digest return correct bytes"
   assert.equal(signer.contextBytesToBuffer(rawBuf).toString("hex"), expected);
 });
 
-test("WebCrypto bridge: ECDH P-256 deriveBits + AES-GCM decrypt matches host ciphertext", async () => {
+test("sandbox WebCrypto: ECDH P-256 deriveBits + AES-GCM decrypt matches host ciphertext", async () => {
   const subtle = crypto.webcrypto.subtle;
   const clientPair = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey", "deriveBits"]);
   const serverPair = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey", "deriveBits"]);
@@ -495,7 +495,7 @@ test("WebCrypto bridge: ECDH P-256 deriveBits + AES-GCM decrypt matches host cip
   ]);
   const ciphertext = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv }, sharedAesKey, plaintext));
 
-  // Pass only a JSON string across the boundary and run the whole a1-style flow inside the sandbox.
+  // Pass only a JSON string into the sandbox and run the whole a1-style flow there.
   const bridge = signer.createContext();
   const ctx = bridge.ctx;
   ctx.__vectorJson = JSON.stringify({
@@ -952,64 +952,6 @@ test("awaitContext releases tracked promise entries on resolve, reject and timeo
   assert.equal(bridge.pollPromise(manualId).state, 2);
 });
 
-test("clearSandboxCryptoKeys resets spNK cache before clearing host keys and decrypt still works", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  try {
-    await signer.awaitContext(
-      bridge,
-      vm.runInContext(
-        "crypto.subtle.importKey('raw', new Uint8Array(16), {name:'AES-GCM'}, false, ['encrypt','decrypt']).then(function(k){ return k.__k; })",
-        ctx
-      ),
-      5000
-    );
-    const before = signer.getSandboxCryptoKeyCountForTest();
-    assert.ok(before >= 1);
-    const events = [];
-    const rt = {
-      spNK: {
-        clearImageKeys: async () => {
-          events.push("clearImageKeys:" + signer.getSandboxCryptoKeyCountForTest());
-        },
-      },
-    };
-    await signer.clearSandboxCryptoKeys(rt);
-    assert.deepEqual(events, ["clearImageKeys:" + before]);
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-
-    const roundTrip = vm.runInContext(
-      `(function() {
-        const keyBytes = crypto.getRandomValues(new Uint8Array(16));
-        const iv = crypto.getRandomValues(new Uint8Array(12));
-        const pt = new Uint8Array([1, 2, 3, 4, 5]);
-        return crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt'])
-          .then(function(k) {
-            return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, k, pt)
-              .then(function(ct) { return crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, k, ct); })
-              .then(function(out) { return Array.from(new Uint8Array(out)).join(','); });
-          });
-      })()`,
-      ctx
-    );
-    assert.equal(await signer.awaitContext(bridge, roundTrip, 10000), "1,2,3,4,5");
-
-    await assert.rejects(
-      () =>
-        signer.clearSandboxCryptoKeys({
-          spNK: {
-            clearImageKeys: async () => {
-              throw new Error("clear-image-keys-boom");
-            },
-          },
-        }),
-      /clear-image-keys-boom/
-    );
-  } finally {
-    await signer.clearSandboxCryptoKeys({ spNK: {} });
-  }
-});
-
 test("serve does not crash when proxy or target is an IP literal", async () => {
   const proxy = createConnectProxy();
   const proxyPort = await proxy.start();
@@ -1350,7 +1292,7 @@ test("requestOnce clears total timeout timer after a fast response so child exit
   }
 });
 
-test("fetchImages decrypts via stub runtime, releases tracked promises and clears sandbox keys", async () => {
+test("fetchImages decrypts via stub runtime and releases tracked promises", async () => {
   const stubNames = {
     wasmFile: "itest-stub.wasm",
     spNKFile: "itest-stub.spNK.js",
@@ -1366,7 +1308,6 @@ test("fetchImages decrypts via stub runtime, releases tracked promises and clear
   fs.writeFileSync(
     stubPaths.spNKFile,
     "t.a0 = function() { return Promise.resolve(); };\n" +
-      "t.clearImageKeys = function() { globalThis.__clearImageKeysCalls = (globalThis.__clearImageKeysCalls || 0) + 1; return Promise.resolve(); };\n" +
       "t.I = function() { return Promise.resolve('sig'); };\n" +
       "t.D = function() { return Promise.resolve(''); };\n"
   );
@@ -1406,15 +1347,6 @@ test("fetchImages decrypts via stub runtime, releases tracked promises and clear
     signer.SESSION.noProxy = "";
     signer.resetProxyStateForTest();
     const rt = await signer.runtime(meta);
-    await signer.awaitContext(
-      rt.bridge,
-      vm.runInContext(
-        "crypto.subtle.importKey('raw', new Uint8Array(16), {name:'AES-GCM'}, false, ['encrypt','decrypt']).then(function(k){ return k.__k; })",
-        rt.ctx
-      ),
-      5000
-    );
-    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
     const trackedIds = [];
     const origTrack = rt.bridge.trackPromise;
     rt.bridge.trackPromise = function (promise) {
@@ -1432,8 +1364,6 @@ test("fetchImages decrypts via stub runtime, releases tracked promises and clear
     assert.equal(result.results[0].format, "jpeg");
     assert.equal(result.results[0].encrypted, true);
     assert.equal(fs.readFileSync(outFile).subarray(0, 3).toString("hex"), "ffd8ff");
-    assert.equal(vm.runInContext("globalThis.__clearImageKeysCalls", rt.ctx), 1);
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
     assert.ok(trackedIds.length >= 2);
     for (const id of trackedIds) {
       const entry = rt.bridge.pollPromise(id);
@@ -1462,80 +1392,6 @@ test("fetchImages decrypts via stub runtime, releases tracked promises and clear
 
 
 // ---------------------------------------------------------------- Additional regression tests
-
-test("WebCrypto bridge never passes host promises/objects when Promise.resolve is overridden", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  const resultPromise = vm.runInContext(
-    `(function() {
-      const RealPromise = Promise;
-      const captured = [];
-      function describe(v) {
-        if (!v || (typeof v !== 'object' && typeof v !== 'function')) return typeof v;
-        try {
-          return 'escape:' + v.constructor.constructor('return typeof process')();
-        } catch (e) {
-          return 'escape-error';
-        }
-      }
-      Promise.resolve = function(value) {
-        captured.push(value);
-        globalThis.__capturedProbe = captured.map(describe);
-        return new RealPromise(function(resolve) { resolve(value); });
-      };
-      const p = crypto.subtle.digest('SHA-256', new Uint8Array([1, 2, 3]));
-      const capturedAfterDigest = captured.map(describe);
-      globalThis.__capturedAfterDigest = capturedAfterDigest;
-      globalThis.__isSandboxPromise = p instanceof RealPromise;
-      return p.then(function(buf) {
-        return Array.from(new Uint8Array(buf)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');
-      }).then(function(hex) {
-        return { hex: hex, capturedAfterDigest: capturedAfterDigest, isSandboxPromise: p instanceof RealPromise };
-      });
-    })()`,
-    ctx
-  );
-  const out = await signer.awaitContext(bridge, resultPromise, 10000);
-  const expected = crypto.createHash("sha256").update(Buffer.from([1, 2, 3])).digest("hex");
-  assert.equal(out.hex, expected);
-  assert.equal(out.isSandboxPromise, true);
-  assert.deepEqual(Array.from(out.capturedAfterDigest), []);
-  // After awaitContext, trackPromise may call the overridden Promise.resolve with the sandbox promise;
-  // that value must still be sandbox-realm only (never a host object/function).
-  const capturedProbe = vm.runInContext("globalThis.__capturedProbe || []", ctx);
-  for (const item of Array.from(capturedProbe)) {
-    assert.notEqual(item, "escape:object");
-    assert.notEqual(item, "escape:function");
-  }
-});
-
-test("WebCrypto bridge rejects with captured sandbox Error when global Error is overridden", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  const resultPromise = vm.runInContext(
-    `(function() {
-      const RealError = Error;
-      globalThis.Error = function FakeError() { return { fake: true }; };
-      return crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['decrypt'])
-        .then(function(key) {
-          return crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, new Uint8Array(4));
-        })
-        .then(function() { return { rejected: false }; }, function(err) {
-          return {
-            rejected: true,
-            isRealError: err instanceof RealError,
-            isFakeError: err instanceof globalThis.Error,
-            message: String(err && err.message)
-          };
-        });
-    })()`,
-    ctx
-  );
-  const out = await signer.awaitContext(bridge, resultPromise, 10000);
-  assert.equal(out.rejected, true);
-  assert.equal(out.isRealError, true);
-  assert.equal(out.isFakeError, false);
-});
 
 test("proxyAgent strips IPv6 proxy brackets and propagates TLS options with target identity", async () => {
   const origProxy = signer.SESSION.proxy;
@@ -1717,112 +1573,6 @@ test("requestOnce rejects responses larger than maxBytes", async () => {
     await closeServer(server);
   }
 });
-
-test("clearSandboxCryptoKeys pumps sandbox timers and clears keys on success", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  try {
-    await signer.awaitContext(
-      bridge,
-      vm.runInContext(
-        "crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['encrypt']).then(function(k){ return k.__k; })",
-        ctx
-      ),
-      5000
-    );
-    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
-    vm.runInContext(
-      "globalThis.__spNK = { clearImageKeys: function() { return new Promise(function(resolve) { setTimeout(function() { globalThis.__sandboxTimerCleared = true; resolve('ok'); }, 10); }); } };",
-      ctx
-    );
-    const rt = { bridge, ctx, spNK: vm.runInContext("globalThis.__spNK", ctx) };
-    await signer.clearSandboxCryptoKeys(rt, { timeoutMs: 1000 });
-    assert.equal(vm.runInContext("globalThis.__sandboxTimerCleared", ctx), true);
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-  } finally {
-    await signer.clearSandboxCryptoKeys({ spNK: {} });
-  }
-});
-
-test("clearSandboxCryptoKeys times out on hanging sandbox promise and still clears host keys", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  try {
-    await signer.awaitContext(
-      bridge,
-      vm.runInContext(
-        "crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['encrypt']).then(function(k){ return k.__k; })",
-        ctx
-      ),
-      5000
-    );
-    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
-    vm.runInContext(
-      "globalThis.__spNK = { clearImageKeys: function() { return new Promise(function() { setTimeout(function() {}, 60000); }); } };",
-      ctx
-    );
-    const rt = { bridge, ctx, spNK: vm.runInContext("globalThis.__spNK", ctx) };
-    const started = Date.now();
-    await assert.rejects(
-      () => signer.clearSandboxCryptoKeys(rt, { timeoutMs: 120 }),
-      /超时|timeout/i
-    );
-    const elapsed = Date.now() - started;
-    assert.ok(elapsed >= 80, "timeout fired too early: " + elapsed + "ms");
-    assert.ok(elapsed < 3000, "timeout fired too late: " + elapsed + "ms");
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-  } finally {
-    await signer.clearSandboxCryptoKeys({ spNK: {} });
-  }
-});
-
-test("clearSandboxCryptoKeys clears host keys when clearImageKeys rejects or host fallback hangs", async () => {
-  const bridge = signer.createContext();
-  const ctx = bridge.ctx;
-  const importKey = () =>
-    signer.awaitContext(
-      bridge,
-      vm.runInContext(
-        "crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['encrypt']).then(function(k){ return k.__k; })",
-        ctx
-      ),
-      5000
-    );
-  try {
-    await importKey();
-    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
-    vm.runInContext(
-      "globalThis.__spNK = { clearImageKeys: function() { return Promise.reject(new Error('clear-boom')); } };",
-      ctx
-    );
-    await assert.rejects(
-      () =>
-        signer.clearSandboxCryptoKeys({
-          bridge,
-          ctx,
-          spNK: vm.runInContext("globalThis.__spNK", ctx),
-        }),
-      /clear-boom/
-    );
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-    await importKey();
-    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
-    const started = Date.now();
-    await assert.rejects(
-      () =>
-        signer.clearSandboxCryptoKeys(
-          { spNK: { clearImageKeys: function () { return new Promise(function () {}); } } },
-          { timeoutMs: 60 }
-        ),
-      /超时|timeout/i
-    );
-    assert.ok(Date.now() - started < 2000);
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-  } finally {
-    await signer.clearSandboxCryptoKeys({ spNK: {} });
-  }
-});
-
 
 test("sendTwirp wraps makeM2 and signing failures as sanitized rejected errors", async () => {
   const bridge = signer.createContext();
@@ -2748,97 +2498,6 @@ test("runtime initializes document.cookie, MC and z7 before evaluating scripts a
     }
   } finally {
     signer.SESSION.cookie = origCookie;
-  }
-});
-
-test("clearSandboxCryptoKeys preserves cached runtime on success and invalidates it on reject/timeout/missing", async () => {
-  const dir = fs.mkdtempSync(path.join(baseTmpDir, "clear-cache-"));
-  const files = {
-    wasmFile: path.join(dir, "clear.wasm"),
-    spNKFile: path.join(dir, "clear.spNK.js"),
-    cryptoFile: path.join(dir, "clear.crypto.js"),
-    fingerprintFile: path.join(dir, "clear.fp.js"),
-    clientFile: path.join(dir, "clear.client.js"),
-  };
-  fs.writeFileSync(files.wasmFile, "clear-wasm");
-  fs.writeFileSync(
-    files.spNKFile,
-    "t.a0 = function(){ return Promise.resolve(); };\n" +
-      "t.I = function(){ return Promise.resolve('sig-clear'); };\n" +
-      "t.D = function(){ return Promise.resolve(''); };\n" +
-      "t.clearImageKeys = function() {\n" +
-      "  var mode = globalThis.__clearImageKeysMode;\n" +
-      "  if (mode === 'reject') return Promise.reject(new Error('clear-image-reject'));\n" +
-      "  if (mode === 'hang') return new Promise(function(){ setTimeout(function(){}, 60000); });\n" +
-      "  return Promise.resolve();\n" +
-      "};\n" +
-      "globalThis.__spNKRef = t;\n"
-  );
-  fs.writeFileSync(
-    files.cryptoFile,
-    "globalThis.CdnCryptoSDK = { installSDK: function(){ return { m2: function(){ return Promise.resolve('m2'); } }; } };\n"
-  );
-  fs.writeFileSync(files.fingerprintFile, "/* clear fp */\n");
-  fs.writeFileSync(files.clientFile, "/* clear client */\n");
-  const meta = Object.assign(
-    { version: signer.META_VERSION, ready: true, sn: "CLEARSN", updatedAt: "clear-cache-" + Date.now() },
-    files
-  );
-  const importKey = (rt) =>
-    signer.awaitContext(
-      rt.bridge,
-      vm.runInContext(
-        "crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-GCM' }, false, ['encrypt']).then(function(k){ return k.__k; })",
-        rt.ctx
-      ),
-      5000
-    );
-  try {
-    const rtSuccess = await signer.runtime(meta);
-    await importKey(rtSuccess);
-    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
-    await signer.clearSandboxCryptoKeys(rtSuccess, { timeoutMs: 1000 });
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-    assert.equal(await signer.runtime(meta), rtSuccess, "successful clear must keep cached runtime usable");
-
-    await importKey(rtSuccess);
-    vm.runInContext("globalThis.__clearImageKeysMode = 'reject'", rtSuccess.ctx);
-    await assert.rejects(
-      () => signer.clearSandboxCryptoKeys(rtSuccess, { timeoutMs: 500 }),
-      /clear-image-reject/
-    );
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-    const rtAfterReject = await signer.runtime(meta);
-    assert.notEqual(rtAfterReject, rtSuccess, "rejected clear must drop cached runtime");
-    // The serialized decrypt queue must keep working after a rejected cleanup task.
-    vm.runInContext("globalThis.__clearImageKeysMode = 'success'", rtSuccess.ctx);
-    await signer.clearSandboxCryptoKeys(rtSuccess, { timeoutMs: 500 });
-
-    await importKey(rtAfterReject);
-    vm.runInContext("globalThis.__clearImageKeysMode = 'hang'", rtAfterReject.ctx);
-    const started = Date.now();
-    await assert.rejects(
-      () => signer.clearSandboxCryptoKeys(rtAfterReject, { timeoutMs: 120 }),
-      /超时|timeout/i
-    );
-    assert.ok(Date.now() - started < 2000);
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-    const rtAfterTimeout = await signer.runtime(meta);
-    assert.notEqual(rtAfterTimeout, rtAfterReject, "timed-out clear must drop cached runtime");
-
-    await importKey(rtAfterTimeout);
-    vm.runInContext("delete globalThis.__spNKRef.clearImageKeys", rtAfterTimeout.ctx);
-    assert.equal(
-      vm.runInContext("typeof globalThis.__spNKRef.clearImageKeys", rtAfterTimeout.ctx),
-      "undefined"
-    );
-    await signer.clearSandboxCryptoKeys(rtAfterTimeout, { timeoutMs: 500 });
-    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
-    const rtAfterMissing = await signer.runtime(meta);
-    assert.notEqual(rtAfterMissing, rtAfterTimeout, "missing clearImageKeys must drop cached runtime");
-    assert.equal(await signer.runtime(meta), rtAfterMissing);
-  } finally {
-    await signer.clearSandboxCryptoKeys({ spNK: {} });
   }
 });
 

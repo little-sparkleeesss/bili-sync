@@ -47,7 +47,6 @@ const META_VERSION = 4;
 const REFRESH_FAIL_TTL_MS = 10 * 60 * 1000;
 const PROBE_COMIC_ID = 25969;
 const PROBE_SN_TIMEOUT_MS = 15000;
-const CLEAR_IMAGE_KEYS_TIMEOUT_MS = 10000;
 
 const SESSION = {
   cookie: process.env.MANGA_COOKIE || "",
@@ -1728,349 +1727,18 @@ function contextBootstrap() {
   };
 }
 
-// ---------------------------------------------------------------- Sandbox & WebCrypto bridge
-
-// CryptoKey handles stay in the host process; sandbox only holds opaque numeric IDs.
-const SANDBOX_CRYPTO_KEYS = new Map();
-let SANDBOX_CRYPTO_KEY_SEQ = 1;
-
-function getSandboxCryptoKeyCountForTest() {
-  return SANDBOX_CRYPTO_KEYS.size;
-}
-
-function createSandboxCryptoBridge() {
-  const toB64 = (b) => Buffer.from(b).toString("base64");
-  const fromB64 = (s) => new Uint8Array(Buffer.from(String(s), "base64"));
-  const callOk = (onOk, value) => {
-    try {
-      if (typeof onOk === "function") onOk(value);
-    } catch (_) {
-      /* ignore sandbox callback failures */
-    }
-  };
-  const callFail = (onFail) => {
-    try {
-      if (typeof onFail === "function") onFail();
-    } catch (_) {
-      /* ignore sandbox callback failures */
-    }
-  };
-  // Callback-style bridge: never returns a host Promise/object/function to the sandbox.
-  // Only primitive string/number values are ever delivered via onOk; onFail receives no args.
-  const hostAsync = (run, mapOk, onOk, onFail) => {
-    try {
-      Promise.resolve(run()).then(
-        (value) => {
-          let out;
-          try {
-            out = mapOk ? mapOk(value) : value;
-          } catch (_) {
-            callFail(onFail);
-            return;
-          }
-          if (typeof out !== "string" && typeof out !== "number") {
-            callFail(onFail);
-            return;
-          }
-          callOk(onOk, out);
-        },
-        () => callFail(onFail)
-      );
-    } catch (_) {
-      callFail(onFail);
-    }
-    return undefined;
-  };
-  const algFromJson = (algJson) => {
-    const alg = JSON.parse(String(algJson));
-    if (alg && typeof alg === "object") {
-      if (alg.publicId !== undefined) {
-        alg.public = SANDBOX_CRYPTO_KEYS.get(alg.publicId);
-        delete alg.publicId;
-      }
-      if (alg.ivB64 !== undefined) {
-        alg.iv = fromB64(alg.ivB64);
-        delete alg.ivB64;
-      }
-      if (alg.counterB64 !== undefined) {
-        alg.counter = fromB64(alg.counterB64);
-        delete alg.counterB64;
-      }
-    }
-    return alg;
-  };
-  return {
-    getRandomValuesB64(len) {
-      try {
-        const n = Number(len);
-        if (!Number.isFinite(n) || n < 0) return "";
-        return toB64(crypto.randomBytes(Math.floor(n)));
-      } catch (_) {
-        return "";
-      }
-    },
-    subtleDigest(algName, dataB64, onOk, onFail) {
-      return hostAsync(
-        () => crypto.webcrypto.subtle.digest(String(algName), fromB64(dataB64)),
-        toB64,
-        onOk,
-        onFail
-      );
-    },
-    subtleImportKey(format, keyDataStr, algJson, extractable, usagesJson, onOk, onFail) {
-      return hostAsync(
-        () => {
-          const fmt = String(format);
-          const data = fmt === "jwk" ? JSON.parse(String(keyDataStr)) : fromB64(keyDataStr);
-          const alg = JSON.parse(String(algJson));
-          const usages = JSON.parse(String(usagesJson));
-          return crypto.webcrypto.subtle.importKey(fmt, data, alg, !!extractable, usages).then((key) => {
-            const id = SANDBOX_CRYPTO_KEY_SEQ++;
-            SANDBOX_CRYPTO_KEYS.set(id, key);
-            return id;
-          });
-        },
-        (id) => id,
-        onOk,
-        onFail
-      );
-    },
-    subtleDeriveBits(algJson, baseKeyId, length, onOk, onFail) {
-      return hostAsync(
-        () => {
-          const alg = algFromJson(algJson);
-          return crypto.webcrypto.subtle.deriveBits(
-            alg,
-            SANDBOX_CRYPTO_KEYS.get(baseKeyId),
-            Number(length)
-          );
-        },
-        toB64,
-        onOk,
-        onFail
-      );
-    },
-    subtleDecrypt(algJson, keyId, dataB64, onOk, onFail) {
-      return hostAsync(
-        () => {
-          const alg = algFromJson(algJson);
-          return crypto.webcrypto.subtle.decrypt(alg, SANDBOX_CRYPTO_KEYS.get(keyId), fromB64(dataB64));
-        },
-        toB64,
-        onOk,
-        onFail
-      );
-    },
-    subtleEncrypt(algJson, keyId, dataB64, onOk, onFail) {
-      return hostAsync(
-        () => {
-          const alg = algFromJson(algJson);
-          return crypto.webcrypto.subtle.encrypt(alg, SANDBOX_CRYPTO_KEYS.get(keyId), fromB64(dataB64));
-        },
-        toB64,
-        onOk,
-        onFail
-      );
-    },
-    subtleExportKey(format, keyId, onOk, onFail) {
-      return hostAsync(
-        () => {
-          const fmt = String(format);
-          return crypto.webcrypto.subtle.exportKey(fmt, SANDBOX_CRYPTO_KEYS.get(keyId)).then((out) =>
-            fmt === "jwk" ? JSON.stringify(out) : toB64(out)
-          );
-        },
-        (out) => out,
-        onOk,
-        onFail
-      );
-    },
-  };
-}
-
-function installSandboxCrypto(ctx) {
-  // Host bridge object is only passed as an IIFE argument and deleted from globalThis immediately.
-  ctx.__hostBridgeTmp = createSandboxCryptoBridge();
-  try {
-    vm.runInContext(
-      `(function(HB) {
-  const SafePromise = Promise;
-  const SafeError = Error;
-  const SafeThen = SafePromise.prototype.then;
-  delete globalThis.__hostBridgeTmp;
-  function fromB64(s) {
-    const bin = atob(String(s));
-    const u = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
-    return u;
-  }
-  function toB64(u8) {
-    let s = '';
-    for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
-    return btoa(s);
-  }
-  function toB64FromData(data) {
-    if (data instanceof ArrayBuffer) return toB64(new Uint8Array(data));
-    return toB64(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-  }
-  function wrapKey(id) {
-    const o = Object.create(null);
-    Object.defineProperty(o, '__k', { value: id });
-    return o;
-  }
-  function algToStr(alg, extra) {
-    const o = { name: typeof alg === 'string' ? alg : String(alg.name) };
-    if (extra) {
-      if (extra.length !== undefined) o.length = Number(extra.length);
-      if (extra.iv !== undefined) o.ivB64 = toB64FromData(extra.iv);
-      if (extra.counter !== undefined) o.counterB64 = toB64FromData(extra.counter);
-    }
-    if (alg && typeof alg === 'object') {
-      if (alg.namedCurve) o.namedCurve = String(alg.namedCurve);
-      if (alg.hash) o.hash = typeof alg.hash === 'string' ? alg.hash : String(alg.hash.name);
-      if (alg.public) o.publicId = alg.public.__k;
-    }
-    return JSON.stringify(o);
-  }
-  // Host bridge methods are callback-style and return undefined synchronously.
-  // This wrapper creates only sandbox-realm Promises/Errors and accepts only primitive results.
-  function safeAsync(start) {
-    return new SafePromise(function(resolve, reject) {
-      let settled = false;
-      function onOk(value) {
-        if (settled) return;
-        settled = true;
-        if (typeof value === 'string' || typeof value === 'number') {
-          resolve(value);
-        } else {
-          reject(new SafeError('WebCrypto bridge call failed'));
-        }
-      }
-      function onFail() {
-        if (settled) return;
-        settled = true;
-        reject(new SafeError('WebCrypto bridge call failed'));
-      }
-      try {
-        start(onOk, onFail);
-      } catch (_) {
-        onFail();
-      }
-    });
-  }
-  function safeThen(promise, onFulfilled) {
-    return SafeThen.call(promise, onFulfilled);
-  }
-  const subtle = Object.create(null);
-  subtle.digest = function(alg, data) {
-    const algName = typeof alg === 'string' ? alg : String(alg.name);
-    const dataB64 = toB64FromData(data);
-    return safeThen(safeAsync(function(onOk, onFail) {
-      HB.subtleDigest(algName, dataB64, onOk, onFail);
-    }), function(b64) {
-      return fromB64(b64).buffer;
-    });
-  };
-  subtle.importKey = function(format, keyData, alg, extractable, usages) {
-    const kd = format === 'jwk' ? JSON.stringify(keyData) : toB64FromData(keyData);
-    const u = [];
-    for (let i = 0; i < (usages || []).length; i++) u.push(String(usages[i]));
-    const algStr = algToStr(alg);
-    return safeThen(safeAsync(function(onOk, onFail) {
-      HB.subtleImportKey(String(format), kd, algStr, !!extractable, JSON.stringify(u), onOk, onFail);
-    }), wrapKey);
-  };
-  subtle.deriveBits = function(alg, baseKey, length) {
-    const algStr = algToStr(alg);
-    const keyId = baseKey.__k;
-    const bits = Number(length);
-    return safeThen(safeAsync(function(onOk, onFail) {
-      HB.subtleDeriveBits(algStr, keyId, bits, onOk, onFail);
-    }), function(b64) {
-      return fromB64(b64).buffer;
-    });
-  };
-  subtle.decrypt = function(alg, key, data) {
-    const algStr = algToStr(alg, alg);
-    const keyId = key.__k;
-    const dataB64 = toB64FromData(data);
-    return safeThen(safeAsync(function(onOk, onFail) {
-      HB.subtleDecrypt(algStr, keyId, dataB64, onOk, onFail);
-    }), function(b64) {
-      return fromB64(b64).buffer;
-    });
-  };
-  subtle.encrypt = function(alg, key, data) {
-    const algStr = algToStr(alg, alg);
-    const keyId = key.__k;
-    const dataB64 = toB64FromData(data);
-    return safeThen(safeAsync(function(onOk, onFail) {
-      HB.subtleEncrypt(algStr, keyId, dataB64, onOk, onFail);
-    }), function(b64) {
-      return fromB64(b64).buffer;
-    });
-  };
-  subtle.exportKey = function(format, key) {
-    const fmt = String(format);
-    const keyId = key.__k;
-    return safeThen(safeAsync(function(onOk, onFail) {
-      HB.subtleExportKey(fmt, keyId, onOk, onFail);
-    }), function(out) {
-      if (fmt === 'jwk') return JSON.parse(out);
-      return fromB64(out).buffer;
-    });
-  };
-  const cryptoObj = Object.create(null);
-  cryptoObj.subtle = subtle;
-  function hostRandomBytes(len) {
-    let b64;
-    try {
-      b64 = HB.getRandomValuesB64(len);
-    } catch (_) {
-      throw new SafeError('WebCrypto random failed');
-    }
-    if (typeof b64 !== 'string') throw new SafeError('WebCrypto random failed');
-    const bytes = fromB64(b64);
-    if (bytes.length !== len) throw new SafeError('WebCrypto random failed');
-    return bytes;
-  }
-  cryptoObj.getRandomValues = function(arr) {
-    const u8 = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
-    u8.set(hostRandomBytes(u8.length));
-    return arr;
-  };
-  cryptoObj.randomUUID = function() {
-    const b = hostRandomBytes(16);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    const hex = [];
-    for (let i = 0; i < 16; i++) hex.push((b[i] + 0x100).toString(16).slice(1));
-    return hex.slice(0,4).join('') + '-' + hex.slice(4,6).join('') + '-' + hex.slice(6,8).join('') + '-' + hex.slice(8,10).join('') + '-' + hex.slice(10).join('');
-  };
-  Object.defineProperty(globalThis, 'crypto', { value: cryptoObj, writable: true, configurable: true });
-})(globalThis.__hostBridgeTmp);
-  `,
-      ctx
-    );
-  } finally {
-    try {
-      delete ctx.__hostBridgeTmp;
-    } catch (_) {
-      /* ignore */
-    }
-  }
-}
-
-/** Create an isolated vm context; exchange only primitive values with the sandbox. */
+/**
+ * Create a vm context and expose the host's standard WebCrypto directly (upstream-downstream style).
+ * Node's vm is not a security boundary; the site SDK expects crypto.subtle and getRandomValues.
+ */
 function createContext(wasmBytes) {
   const ctx = vm.createContext(Object.create(null));
+  ctx.crypto = globalThis.crypto;
   ctx.__wasmBase64 = wasmBytes ? Buffer.from(wasmBytes).toString("base64") : "";
   ctx.__ua = UA;
   const bootstrapBridge = vm.runInContext("(" + contextBootstrap.toString() + ")()", ctx, {
     filename: "manga-sandbox-bootstrap.js",
   });
-  installSandboxCrypto(ctx);
-  delete ctx.__hostBridgeTmp;
   return {
     ctx,
     trackPromise: ctx.__trackPromise,
@@ -2848,90 +2516,6 @@ function serializedDecrypt(rt, task) {
   return run;
 }
 
-/**
- * Reset the sandbox spNK image-key LRU first, then clear the host CryptoKey map.
- * Clearing the host map while the sandbox still holds old key wrappers breaks later decrypts.
- */
-function awaitHostWithTimeout(promiseLike, timeoutMs, label) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      reject(new Error("等待 " + label + " 超时 (timed out after " + timeoutMs + "ms)"));
-    }, timeoutMs);
-    Promise.resolve(promiseLike).then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(error);
-      }
-    );
-  });
-}
-
-async function clearSandboxCryptoKeys(rt, options) {
-  if (!rt) return;
-  const rawTimeout = Number(
-    options && typeof options === "object" ? options.timeoutMs : options
-  );
-  const envTimeout = Number(
-    process.env.MANGA_CLEAR_KEYS_TIMEOUT_MS || process.env.MANGA_CLEAR_IMAGE_KEYS_TIMEOUT_MS
-  );
-  const timeoutMs =
-    Number.isFinite(rawTimeout) && rawTimeout > 0
-      ? rawTimeout
-      : Number.isFinite(envTimeout) && envTimeout > 0
-        ? envTimeout
-        : CLEAR_IMAGE_KEYS_TIMEOUT_MS;
-  const invalidateRuntime = () => {
-    if (RUNTIME_CACHE && RUNTIME_CACHE === rt) {
-      RUNTIME_CACHE = null;
-      IMAGE_DECRYPTOR_PROMISE = null;
-    }
-    SANDBOX_CRYPTO_KEYS.clear();
-  };
-  await serializedDecrypt(rt, async () => {
-    let cleared = false;
-    try {
-      if (rt.spNK && typeof rt.spNK.clearImageKeys === "function") {
-        const pending = rt.spNK.clearImageKeys();
-        // Real sandbox promises are cross-realm (not instanceof host Promise); synthetic
-        // test runtimes may return a host Promise, which must not be passed into the sandbox.
-        if (rt.bridge && !(pending instanceof Promise)) {
-          try {
-            await awaitContext(rt.bridge, pending, timeoutMs);
-          } catch (e) {
-            const message = e && e.message ? String(e.message) : "";
-            if (/超时/.test(message)) {
-              throw new Error("等待 clearImageKeys 超时 (timed out after " + timeoutMs + "ms)");
-            }
-            throw e;
-          }
-        } else {
-          await awaitHostWithTimeout(pending, timeoutMs, "clearImageKeys");
-        }
-        cleared = true;
-      }
-    } catch (e) {
-      invalidateRuntime();
-      throw e;
-    }
-    if (cleared) {
-      SANDBOX_CRYPTO_KEYS.clear();
-    } else {
-      invalidateRuntime();
-    }
-  });
-}
-
 /** Validate a site SDK image-decrypt result ({code, bcode, data}) and return plaintext Buffer. */
 function parseDecryptResultBytes(out) {
   if (!out || typeof out !== "object") throw new Error("Image decrypt failed: no result from site SDK");
@@ -3013,14 +2597,6 @@ async function fetchImages(params) {
     }
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
-  if (runtimePromise) {
-    try {
-      const rt = await runtimePromise;
-      await clearSandboxCryptoKeys(rt);
-    } catch (e) {
-      log("Crypto key cleanup failed: " + sanitizeErrorMessage(e && e.message ? e.message : String(e)));
-    }
-  }
   return { results: results };
 }
 
@@ -3221,7 +2797,6 @@ if (require.main === module) {
 
 module.exports = {
   createContext,
-  installSandboxCrypto,
   awaitContext,
   loadSpNK,
   contextBytesFromBase64,
@@ -3247,9 +2822,6 @@ module.exports = {
   runtime,
   ensureRuntime,
   syncRuntimeSession,
-  clearSandboxCryptoKeys,
-  CLEAR_IMAGE_KEYS_TIMEOUT_MS,
-  getSandboxCryptoKeyCountForTest,
   sendTwirp,
   getApiCalls,
   resetApiCalls,
