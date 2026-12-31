@@ -1,8 +1,9 @@
 //! 哔哩哔哩漫画(manga.bilibili.com)接口封装.
 //!
-//! 作品详情 / 单话页面清单 / 页面下载地址三个接口的请求体需要站点 wasm 生成的 `m2`,
-//! URL 需要 `ultra_sign`, 响应需要解密, 另外还必须携带站点构建产物里的
-//! `x-bili-data-sn` 常量.算法本身是 Go wasm, 且会随站点构建漂移, 因此这里复用
+//! 作品详情(ComicDetail) / 单话页面清单(GetImageIndex) / 页面下载地址(ImageToken) 三个接口
+//! 的 URL 均需要 `ultra_sign`, 响应均需要解密, 另外还必须携带站点构建产物里的
+//! `x-bili-data-sn` 常量; 其中详情与页面清单接口的请求体需要站点 wasm 生成的 `m2`,
+//! ImageToken 请求体则不发送 `m2`. 算法本身是 Go wasm, 且会随站点构建漂移, 因此这里复用
 //! 项目已有的"Node 子进程签名器"模式: 把 `scripts/manga-signer.cjs` 内嵌进二进制,
 //! 首次使用时释放到 `CONFIG_DIR/tools/manga/`, 再用 Node 现场运行站点 wasm.
 //!
@@ -488,14 +489,17 @@ fn prepaid_twirp_calls(command: &str) -> u64 {
 }
 
 /// 命令失败(超时/IO/协议损坏等拿不到响应 `api_calls`)时的保守 Twirp 调用数估算.
+///
+/// sidecar 丢失响应前可能已完成 SN 探测候选请求或 `callTwirp` 刷新重试, 内部实际调用数无法
+/// 从响应中获知, 因此这里取保守上界; 正常成功响应仍按 sidecar 返回的实际 `api_calls` 记账.
 fn estimated_twirp_calls(command: &str) -> u64 {
     match command {
-        // ComicDetail 单次请求.
-        "comic-detail" => 1,
-        // GetImageIndex + ImageToken 两次请求, 失败前可能已发出 1~2 次, 按 2 保守估算.
-        "chapter-pages" => 2,
-        // fetch-images 稳态为 0, 但首次 bootstrap / 资产刷新可能发出探测请求; 失败时按 1 估算.
-        "fetch-images" => 1,
+        // ComicDetail 单次请求, 叠加 SN 探测候选与刷新重试的保守上界.
+        "comic-detail" => 4,
+        // GetImageIndex + ImageToken 两次请求, 叠加 SN 探测/刷新重试的保守上界.
+        "chapter-pages" => 4,
+        // fetch-images 稳态为 0, 但首次 bootstrap / 资产刷新 / SN 探测可能发出请求; 按 2 保守估算.
+        "fetch-images" => 2,
         // 其他/早拒命令按 1 次保守估算.
         _ => 1,
     }
@@ -738,32 +742,57 @@ async fn run_sidecar_once(command: &str, args: &Value, context: &MangaContext<'_
     }
 }
 
-/// 确定传给签名器的代理地址: 优先 `MANGA_PROXY`, 未设置时复用常见的 HTTP(S)/ALL 代理环境变量.
+/// 传给签名器的代理地址候选顺序(高优先级在前):
+/// `MANGA_PROXY`, `HTTPS_PROXY`/`https_proxy`, `ALL_PROXY`/`all_proxy`, `HTTP_PROXY`/`http_proxy`.
+const PROXY_ENV_KEYS: &[&str] = &[
+    "MANGA_PROXY",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
+
+/// 串行化测试中对代理环境变量的修改(测试构建中的 `Client::try_new` 也会获取该锁).
+#[cfg(test)]
+pub(crate) static PROXY_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 确定传给签名器的代理地址: 按 `PROXY_ENV_KEYS` 顺序取第一个非 SOCKS 的非空配置.
 ///
-/// 签名器的 `proxyAgent` 只支持 HTTP CONNECT(http/https); 当 `ALL_PROXY` 指向 SOCKS 代理
-/// (例如 `ALL_PROXY=socks5://...`)时跳过该值继续找 HTTP(S) 代理, 避免泄露直连或报错.
+/// 签名器的 `proxyAgent` 只支持 HTTP CONNECT(http/https); 当 `ALL_PROXY` 等指向 SOCKS 代理
+/// (例如 `ALL_PROXY=socks5://...`)时跳过该值继续找下一个, 避免误用不支持的 socks.
+/// 显式设置且非空的非 SOCKS 值(包括 `http://` 缺少主机、`ftp://` 等畸形/不支持配置)不会被
+/// 静默丢弃或回退直连, 而是保留并交给媒体客户端与签名器 fail-closed 报错.
 pub(crate) fn effective_proxy_env() -> Option<String> {
-    [
-        "MANGA_PROXY",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-    ]
-    .into_iter()
-    .filter_map(|key| std::env::var(key).ok())
-    .map(|value| normalize_proxy_candidate(&value))
-    .find(|value| !value.is_empty())
+    PROXY_ENV_KEYS
+        .iter()
+        .copied()
+        .filter_map(|key| std::env::var(key).ok())
+        .find_map(|value| normalize_proxy_candidate(&value))
 }
 
-fn normalize_proxy_candidate(raw: &str) -> String {
+/// 规范化单个代理候选值:
+/// - 空白或 SOCKS scheme(不支持)返回 `None`, 由调用方继续尝试下一个环境变量;
+/// - 其余非空值(含显式设置但畸形/不支持的配置)保留并补全裸 `host:port` 为 `http://...`,
+///   让媒体客户端构建或签名器请求 fail-closed 报错.
+fn normalize_proxy_candidate(raw: &str) -> Option<String> {
     let value = raw.trim();
-    if value.is_empty() || !is_http_proxy_url(value) {
-        return String::new();
+    if value.is_empty() || is_socks_proxy_url(value) {
+        return None;
     }
-    normalize_http_proxy_url(value)
+    Some(normalize_http_proxy_url(value))
+}
+
+/// 判断代理值是否为 SOCKS scheme(当前 HTTP CONNECT 代理链路不支持, 需要跳过).
+fn is_socks_proxy_url(value: &str) -> bool {
+    match value.split_once("://") {
+        Some((scheme, _)) => matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "socks" | "socks4" | "socks4a" | "socks5" | "socks5h"
+        ),
+        None => false,
+    }
 }
 
 /// 把未写 scheme 的 `host:port` 补成 `http://host:port`:
@@ -773,16 +802,6 @@ fn normalize_http_proxy_url(value: &str) -> String {
         value.to_string()
     } else {
         format!("http://{value}")
-    }
-}
-
-fn is_http_proxy_url(value: &str) -> bool {
-    match value.split_once("://") {
-        Some((scheme, rest)) => {
-            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) && !rest.trim().is_empty()
-        }
-        // 未写 scheme 的 `host:port` 视为 HTTP 代理(与 curl / reqwest 行为一致), 由 normalize_http_proxy_url 补全
-        None => true,
     }
 }
 
@@ -1763,23 +1782,101 @@ mod tests {
 
     #[test]
     fn proxy_scheme_filter_and_normalization() {
-        assert!(is_http_proxy_url("http://127.0.0.1:7890"));
-        assert!(is_http_proxy_url("HTTPS://127.0.0.1:7890"));
-        assert!(is_http_proxy_url("127.0.0.1:7890"));
-        assert_eq!(normalize_proxy_candidate(" 127.0.0.1:7890 "), "http://127.0.0.1:7890");
+        assert!(is_socks_proxy_url("socks5://127.0.0.1:1080"));
+        assert!(is_socks_proxy_url("SOCKS5H://127.0.0.1:1080"));
+        assert!(is_socks_proxy_url("socks4://127.0.0.1:1080"));
+        assert!(!is_socks_proxy_url("http://127.0.0.1:7890"));
+        assert!(!is_socks_proxy_url("127.0.0.1:7890"));
+
         assert_eq!(
-            normalize_proxy_candidate("user:pass@proxy.local:8080"),
-            "http://user:pass@proxy.local:8080"
+            normalize_proxy_candidate(" 127.0.0.1:7890 ").as_deref(),
+            Some("http://127.0.0.1:7890")
         );
         assert_eq!(
-            normalize_proxy_candidate("https://proxy.local:8443"),
-            "https://proxy.local:8443"
+            normalize_proxy_candidate("user:pass@proxy.local:8080").as_deref(),
+            Some("http://user:pass@proxy.local:8080")
         );
-        assert_eq!(normalize_proxy_candidate("socks5://127.0.0.1:1080"), "");
-        assert_eq!(normalize_proxy_candidate("socks5h://127.0.0.1:1080"), "");
-        assert_eq!(normalize_proxy_candidate("ftp://127.0.0.1:21"), "");
-        assert_eq!(normalize_proxy_candidate("http://"), "");
-        assert_eq!(normalize_proxy_candidate("   "), "");
+        assert_eq!(
+            normalize_proxy_candidate("https://proxy.local:8443").as_deref(),
+            Some("https://proxy.local:8443")
+        );
+        // SOCKS 代理不支持: 返回 None 以跳过并继续尝试下一个候选
+        assert_eq!(normalize_proxy_candidate("socks5://127.0.0.1:1080"), None);
+        assert_eq!(normalize_proxy_candidate("socks5h://127.0.0.1:1080"), None);
+        // 显式设置但畸形/不支持的值保留, 交给客户端/签名器 fail-closed 报错而非静默直连
+        assert_eq!(
+            normalize_proxy_candidate("ftp://127.0.0.1:21").as_deref(),
+            Some("ftp://127.0.0.1:21")
+        );
+        assert_eq!(normalize_proxy_candidate("http://").as_deref(), Some("http://"));
+        assert_eq!(
+            normalize_proxy_candidate("http://:8080").as_deref(),
+            Some("http://:8080")
+        );
+        assert_eq!(normalize_proxy_candidate("   "), None);
+        assert_eq!(normalize_proxy_candidate(""), None);
+    }
+
+    struct ProxyEnvGuard {
+        key: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl ProxyEnvGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let original = std::env::var_os(key);
+            // SAFETY: 所有修改代理环境变量的测试都在 PROXY_ENV_TEST_LOCK 保护下串行执行,
+            // 且测试构建中的 Client::try_new 也会获取同一把锁后才读取环境变量.
+            match value {
+                Some(value) => unsafe { std::env::set_var(key, value) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+            Self { key, original }
+        }
+    }
+
+    impl Drop for ProxyEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: 同 ProxyEnvGuard::set, 恢复原值同样在持锁期间执行.
+            match &self.original {
+                Some(value) => unsafe { std::env::set_var(self.key, value) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+
+    #[test]
+    fn effective_proxy_env_priority_socks_skip_and_fail_closed() {
+        let _lock = PROXY_ENV_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _restore: Vec<_> = PROXY_ENV_KEYS
+            .iter()
+            .copied()
+            .map(|key| ProxyEnvGuard::set(key, None))
+            .collect();
+        assert_eq!(effective_proxy_env(), None);
+
+        // socks 代理跳过, 继续找下一个非 socks 配置
+        let _manga = ProxyEnvGuard::set("MANGA_PROXY", Some("socks5://127.0.0.1:1080"));
+        let _https = ProxyEnvGuard::set("HTTPS_PROXY", Some("http://127.0.0.1:7890"));
+        assert_eq!(effective_proxy_env().as_deref(), Some("http://127.0.0.1:7890"));
+
+        // 显式设置但畸形/不支持的 HTTP(S) 值保留, 交给客户端 fail-closed 报错
+        let _invalid = ProxyEnvGuard::set("MANGA_PROXY", Some(" http:// "));
+        assert_eq!(effective_proxy_env().as_deref(), Some("http://"));
+
+        // 空白值视为未设置, 继续回退到 HTTPS_PROXY
+        let _blank = ProxyEnvGuard::set("MANGA_PROXY", Some("   "));
+        assert_eq!(effective_proxy_env().as_deref(), Some("http://127.0.0.1:7890"));
+
+        // ALL_PROXY 为 socks 时跳过, 回退到 HTTP_PROXY 并规范化裸 host:port
+        drop(_https);
+        let _all = ProxyEnvGuard::set("ALL_PROXY", Some("socks5h://127.0.0.1:1080"));
+        let _http = ProxyEnvGuard::set("HTTP_PROXY", Some("127.0.0.1:7890"));
+        assert_eq!(effective_proxy_env().as_deref(), Some("http://127.0.0.1:7890"));
+
+        // 不支持协议不被静默丢弃, 原样保留
+        let _ftp = ProxyEnvGuard::set("MANGA_PROXY", Some("ftp://127.0.0.1:21"));
+        assert_eq!(effective_proxy_env().as_deref(), Some("ftp://127.0.0.1:21"));
     }
 
     #[test]
@@ -2334,9 +2431,10 @@ mod tests {
         assert_eq!(prepaid_twirp_calls("chapter-pages"), 1);
         assert_eq!(prepaid_twirp_calls("fetch-images"), 0);
         assert_eq!(prepaid_twirp_calls("unknown"), 0);
-        assert_eq!(estimated_twirp_calls("comic-detail"), 1);
-        assert_eq!(estimated_twirp_calls("chapter-pages"), 2);
-        assert_eq!(estimated_twirp_calls("fetch-images"), 1);
+        assert_eq!(estimated_twirp_calls("comic-detail"), 4);
+        assert_eq!(estimated_twirp_calls("chapter-pages"), 4);
+        assert_eq!(estimated_twirp_calls("fetch-images"), 2);
+        assert_eq!(estimated_twirp_calls("unknown"), 1);
 
         // comic-detail 预付 1, 实际 1: 无欠账无信用
         record_rate_usage(1, prepaid_twirp_calls("comic-detail"));
@@ -2369,21 +2467,21 @@ mod tests {
         record_rate_usage(1, prepaid_twirp_calls("fetch-images"));
         assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 2);
 
-        // 失败路径估算: chapter-pages 估算 2 扣预付 1 => 再欠 1
+        // 失败路径估算: chapter-pages 估算 4 扣预付 1 => 再欠 3
         reset_rate_state();
         record_rate_usage(
             estimated_twirp_calls("chapter-pages"),
             prepaid_twirp_calls("chapter-pages"),
         );
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(PENDING_RATE_CREDIT.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // fetch-images 失败估算 1, 未预付 => 欠 1
+        // fetch-images 失败估算 2, 未预付 => 欠 2, 累计 5
         record_rate_usage(
             estimated_twirp_calls("fetch-images"),
             prepaid_twirp_calls("fetch-images"),
         );
-        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(PENDING_RATE_DEBT.load(std::sync::atomic::Ordering::SeqCst), 5);
 
         // 并发信用抵扣不会出现负债务
         reset_rate_state();
