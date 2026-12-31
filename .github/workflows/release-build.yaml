@@ -4,13 +4,16 @@ on:
   # fork 使用手动触发的 Docker 镜像工作流, 不走上游 tag release 流程
   workflow_dispatch:
 
+env:
+  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/bili-sync-rs
+
 jobs:
   build-binary:
     uses: ./.github/workflows/build-binary.yaml
   github-release:
     name: Create GitHub Release
     needs: build-binary
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
@@ -26,29 +29,37 @@ jobs:
           files: bili-sync-rs*
           tag_name: ${{ github.ref_name }}
           draft: true
-  docker-release:
-    name: Create Docker Image
+  docker-build:
+    name: Build Docker Image (${{ matrix.platform }})
     needs: build-binary
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-26.04
+            release_for: Linux-x86_64
+          - platform: linux/arm64
+            runner: ubuntu-26.04-arm
+            release_for: Linux-aarch64
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
       - name: Download release artifact
         uses: actions/download-artifact@v8
         with:
-          merge-multiple: true
+          name: bili-sync-rs-${{ matrix.release_for }}
       - name: Docker Meta
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ secrets.DOCKERHUB_USERNAME }}/bili-sync-rs
+          images: ${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=latest
             type=raw,value=${{ github.ref_name }}
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Login to DockerHub
@@ -56,20 +67,67 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Build and push Docker image
+      - name: Build and push Docker image by digest
+        id: build
         uses: docker/build-push-action@v5
         with:
           context: .
           file: Dockerfile
-          platforms: |
-            linux/amd64
-            linux/arm64
-            linux/arm/v7
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha, scope=${{ github.workflow }}
-          cache-to: type=gha, scope=${{ github.workflow }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha, scope=${{ github.workflow }}-${{ matrix.release_for }}
+          cache-to: type=gha, scope=${{ github.workflow }}-${{ matrix.release_for }},mode=max
+      - name: Export digest
+        run: |
+          mkdir -p digests
+          echo "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.release_for }}.txt"
+      - name: Upload digest
+        uses: actions/upload-artifact@v6
+        with:
+          name: docker-digest-${{ matrix.release_for }}
+          path: digests/${{ matrix.release_for }}.txt
+          retention-days: 1
+  docker-merge:
+    name: Create Docker Manifest
+    needs: docker-build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: docker-digest-*
+          path: digests
+          merge-multiple: true
+      - name: Docker Meta
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest
+            type=raw,value=${{ github.ref_name }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Login to DockerHub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Create and push manifest list
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && args+=(-t "$tag")
+          done <<< "$TAGS"
+          for digest in digests/*.txt; do
+            args+=("${{ env.IMAGE_NAME }}@$(cat "$digest")")
+          done
+          docker buildx imagetools create "${args[@]}"
       - name: Update DockerHub description
         uses: peter-evans/dockerhub-description@v3
         with:

@@ -12,7 +12,7 @@ on:
 jobs:
   prepare:
     name: Prepare build matrix
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       matrix: ${{ steps.matrix.outputs.value }}
     steps:
@@ -26,9 +26,8 @@ jobs:
           import os
 
           all_platforms = [
-              ("Linux-armv7", "ubuntu-24.04", "armv7-unknown-linux-musleabihf", "bili-sync-rs", "bili-sync-rs-Linux-armv7-musl.tar.gz"),
-              ("Linux-x86_64", "ubuntu-24.04", "x86_64-unknown-linux-musl", "bili-sync-rs", "bili-sync-rs-Linux-x86_64-musl.tar.gz"),
-              ("Linux-aarch64", "ubuntu-24.04", "aarch64-unknown-linux-musl", "bili-sync-rs", "bili-sync-rs-Linux-aarch64-musl.tar.gz"),
+              ("Linux-x86_64", "ubuntu-26.04", "x86_64-unknown-linux-musl", "bili-sync-rs", "bili-sync-rs-Linux-x86_64-musl.tar.gz"),
+              ("Linux-aarch64", "ubuntu-26.04-arm", "aarch64-unknown-linux-musl", "bili-sync-rs", "bili-sync-rs-Linux-aarch64-musl.tar.gz"),
               ("macOS-x86_64", "macOS-latest", "x86_64-apple-darwin", "bili-sync-rs", "bili-sync-rs-Darwin-x86_64.tar.gz"),
               ("macOS-aarch64", "macOS-latest", "aarch64-apple-darwin", "bili-sync-rs", "bili-sync-rs-Darwin-aarch64.tar.gz"),
               ("Windows-x86_64", "windows-latest", "x86_64-pc-windows-msvc", "bili-sync-rs.exe", "bili-sync-rs-Windows-x86_64.zip"),
@@ -36,7 +35,6 @@ jobs:
           linux_map = {
               "linux/amd64": "Linux-x86_64",
               "linux/arm64": "Linux-aarch64",
-              "linux/arm/v7": "Linux-armv7",
           }
           requested = [p.strip() for p in os.environ.get("PLATFORMS", "").split(",") if p.strip()]
           if requested:
@@ -59,7 +57,7 @@ jobs:
           PY
   build-frontend:
     name: Build frontend
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     defaults:
       run:
         working-directory: web

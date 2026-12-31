@@ -6,15 +6,18 @@ on:
       platforms:
         description: 目标架构(逗号分隔)
         type: choice
-        default: linux/amd64,linux/arm64,linux/arm/v7
+        default: linux/amd64,linux/arm64
         options:
-          - linux/amd64,linux/arm64,linux/arm/v7
           - linux/amd64,linux/arm64
           - linux/amd64
+          - linux/arm64
       tags:
         description: 镜像 tag(逗号分隔,默认 latest)
         type: string
         default: latest
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/bili-sync-rs
 
 jobs:
   build-binary:
@@ -22,24 +25,58 @@ jobs:
     with:
       platforms: ${{ inputs.platforms }}
 
-  docker:
-    name: Build And Push Docker Image
-    needs: build-binary
-    runs-on: ubuntu-24.04
+  prepare-docker:
+    name: Prepare docker matrix
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.value }}
+    steps:
+      - name: Generate docker matrix
+        id: matrix
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+
+          archs = {
+              "linux/amd64": ("ubuntu-26.04", "Linux-x86_64"),
+              "linux/arm64": ("ubuntu-26.04-arm", "Linux-aarch64"),
+          }
+          platforms = [p.strip() for p in os.environ.get("PLATFORMS", "").split(",") if p.strip()]
+          unknown = [p for p in platforms if p not in archs]
+          if unknown:
+              raise SystemExit("unsupported platforms: " + ", ".join(unknown))
+          selected = [
+              {
+                  "platform": platform,
+                  "runner": archs[platform][0],
+                  "release_for": archs[platform][1],
+              }
+              for platform in platforms
+          ]
+          print("value=" + json.dumps({"include": selected}, separators=(",", ":")))
+          PY
+
+  docker-build:
+    name: Build Docker Image (${{ matrix.platform }})
+    needs: [build-binary, prepare-docker]
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       actions: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare-docker.outputs.matrix) }}
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
-      - name: Download Linux binaries
+      - name: Download Linux binary
         uses: actions/download-artifact@v8
         with:
-          patterns: bili-sync-rs-Linux-*
-          merge-multiple: true
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+          name: bili-sync-rs-${{ matrix.release_for }}
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Login to GHCR
@@ -48,13 +85,60 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push Docker image
+      - name: Build and push Docker image by digest
+        id: build
         uses: docker/build-push-action@v5
         with:
           context: .
           file: Dockerfile
-          platforms: ${{ inputs.platforms }}
-          push: true
-          tags: ghcr.io/${{ github.repository_owner }}/bili-sync-rs:${{ inputs.tags }}
-          cache-from: type=gha, scope=${{ github.workflow }}
-          cache-to: type=gha, scope=${{ github.workflow }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha, scope=${{ github.workflow }}-${{ matrix.release_for }}
+          cache-to: type=gha, scope=${{ github.workflow }}-${{ matrix.release_for }},mode=max
+      - name: Export digest
+        run: |
+          mkdir -p digests
+          echo "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.release_for }}.txt"
+      - name: Upload digest
+        uses: actions/upload-artifact@v6
+        with:
+          name: docker-digest-${{ matrix.release_for }}
+          path: digests/${{ matrix.release_for }}.txt
+          retention-days: 1
+
+  docker-merge:
+    name: Create Docker Manifest
+    needs: [prepare-docker, docker-build]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: docker-digest-*
+          path: digests
+          merge-multiple: true
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create and push manifest list
+        env:
+          TAGS: ${{ inputs.tags }}
+        run: |
+          args=()
+          IFS=',' read -ra tags <<< "$TAGS"
+          for tag in "${tags[@]}"; do
+            tag="${tag//[[:space:]]/}"
+            [ -n "$tag" ] && args+=(-t "${{ env.IMAGE_NAME }}:$tag")
+          done
+          for digest in digests/*.txt; do
+            args+=("${{ env.IMAGE_NAME }}@$(cat "$digest")")
+          done
+          docker buildx imagetools create "${args[@]}"
