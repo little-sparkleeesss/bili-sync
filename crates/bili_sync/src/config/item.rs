@@ -162,6 +162,87 @@ fn unmask_rendered_path(rendered: &str, windows: bool) -> String {
         .replace(WINDOWS_DRIVE_COLON_PLACEHOLDER, ":")
 }
 
+/// 每次渲染随机生成的临时 token 映射, 用于避免数据中的固定占位符字面量在还原阶段被误解释为路径字符.
+struct PlaceholderEscape {
+    mappings: Vec<(&'static str, String)>,
+}
+
+impl PlaceholderEscape {
+    fn new(data: &serde_json::Value) -> Self {
+        let serialized = serde_json::to_string(data).unwrap_or_default();
+        let placeholders = [
+            UNIX_SEP_PLACEHOLDER,
+            WINDOWS_FORWARD_SEP_PLACEHOLDER,
+            WINDOWS_BACK_SEP_PLACEHOLDER,
+            WINDOWS_DRIVE_COLON_PLACEHOLDER,
+        ];
+        let mut mappings: Vec<(&'static str, String)> = Vec::with_capacity(placeholders.len());
+        for placeholder in placeholders {
+            let token = loop {
+                let token = format!("__BILI_SAFE_{}__", uuid::Uuid::new_v4().simple());
+                if !serialized.contains(&token) && mappings.iter().all(|(_, existing)| existing != &token) {
+                    break token;
+                }
+            };
+            mappings.push((placeholder, token));
+        }
+        Self { mappings }
+    }
+
+    fn escape(&self, input: &str) -> String {
+        let mut escaped = input.to_string();
+        for (placeholder, token) in &self.mappings {
+            if escaped.contains(placeholder) {
+                escaped = escaped.replace(placeholder, token);
+            }
+        }
+        escaped
+    }
+
+    fn restore(&self, input: &str) -> String {
+        let mut restored = input.to_string();
+        for (placeholder, token) in &self.mappings {
+            if restored.contains(token.as_str()) {
+                restored = restored.replace(token.as_str(), placeholder);
+            }
+        }
+        restored
+    }
+}
+
+fn escape_render_data(value: &mut serde_json::Value, escape: &PlaceholderEscape) {
+    match value {
+        serde_json::Value::String(text) => *text = escape.escape(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                escape_render_data(item, escape);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (key, mut value) in entries {
+                let key = escape.escape(&key);
+                escape_render_data(&mut value, escape);
+                map.insert(key, value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn render_path_safe_with_platform(
+    renderer: impl FnOnce(&serde_json::Value) -> Result<String>,
+    data: &serde_json::Value,
+    windows: bool,
+) -> Result<String> {
+    let escape = PlaceholderEscape::new(data);
+    let mut escaped_data = data.clone();
+    escape_render_data(&mut escaped_data, &escape);
+    let rendered = renderer(&escaped_data)?;
+    let unmasked = unmask_rendered_path(&rendered, windows);
+    Ok(escape.restore(&unmasked))
+}
+
 /// 通过将模板字符串中的分隔符替换为自定义的字符串，使得模板字符串中的分隔符得以保留
 impl PathSafeTemplate for handlebars::Handlebars<'_> {
     fn path_safe_register(&mut self, name: &'static str, template: impl Into<String>) -> Result<()> {
@@ -170,18 +251,28 @@ impl PathSafeTemplate for handlebars::Handlebars<'_> {
     }
 
     fn path_safe_render(&self, name: &'static str, data: &serde_json::Value) -> Result<String> {
-        Ok(unmask_rendered_path(&self.render(name, data)?, cfg!(windows)))
+        render_path_safe_with_platform(|data| Ok(self.render(name, data)?), data, cfg!(windows))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
+    fn render_template_with_platform(template: &str, data: &serde_json::Value, windows: bool) -> String {
+        let mut handlebars = handlebars::Handlebars::new();
+        // 与原有测试辅助函数保持一致: 不进行 HTML 转义, 便于直接断言 filenamify 结果
+        handlebars.register_escape_fn(|data| data.to_string());
+        handlebars
+            .register_template_string("test", mask_template_path(template, windows))
+            .unwrap();
+        render_path_safe_with_platform(|data| Ok(handlebars.render("test", data)?), data, windows).unwrap()
+    }
+
     fn render_with_platform(template: &str, value: &str, windows: bool) -> String {
-        let masked = mask_template_path(template, windows);
-        let rendered = masked.replace("{{name}}", value);
-        unmask_rendered_path(&rendered, windows)
+        render_template_with_platform(template, &serde_json::json!({ "name": value }), windows)
     }
 
     #[test]
@@ -213,5 +304,66 @@ mod tests {
         );
         // Unix 下反斜杠不作为路径分隔符, 仍被 filenamify 替换为下划线
         assert_eq!(render_with_platform(r"a\b/{{name}}", "x", false), "a_b/x");
+    }
+
+    #[test]
+    fn data_placeholders_are_not_interpreted_as_path_characters() {
+        // Unix: 数据中的 __SEP__ 保持字面文本, 只有模板自身分隔符变成 `/`
+        assert_eq!(
+            render_template_with_platform(
+                "{{name}}/sub",
+                &serde_json::json!({ "name": "__SEP__tmp__SEP__evil" }),
+                false
+            ),
+            "__SEP__tmp__SEP__evil/sub"
+        );
+        // Windows: 数据中的三种固定占位符均保持字面文本, 不会被还原为 / \ :
+        assert_eq!(
+            render_template_with_platform(
+                r"D:\漫画\{{name}}",
+                &serde_json::json!({
+                    "name": "__SEP_FWD__a__SEP_BACK__b__SEP_DRIVE_COLON__c"
+                }),
+                true
+            ),
+            r"D:\漫画\__SEP_FWD__a__SEP_BACK__b__SEP_DRIVE_COLON__c"
+        );
+        // 嵌套对象与数组中的字符串同样转义
+        assert_eq!(
+            render_template_with_platform(
+                "{{outer.list.[0]}}/{{outer.text}}",
+                &serde_json::json!({
+                    "outer": {
+                        "list": ["__SEP__x"],
+                        "text": "__SEP_FWD__y"
+                    }
+                }),
+                false
+            ),
+            "__SEP__x/__SEP_FWD__y"
+        );
+    }
+
+    #[test]
+    fn path_safe_render_keeps_placeholder_text_in_data() {
+        let mut handlebars = handlebars::Handlebars::new();
+        handlebars
+            .path_safe_register("test", "{{name}}/{{nested.value}}")
+            .unwrap();
+        let rendered = handlebars
+            .path_safe_render(
+                "test",
+                &serde_json::json!({
+                    "name": "__SEP__tmp__SEP__evil",
+                    "nested": { "value": "__SEP_DRIVE_COLON__" }
+                }),
+            )
+            .unwrap();
+        assert_eq!(rendered, "__SEP__tmp__SEP__evil/__SEP_DRIVE_COLON__");
+        assert!(!Path::new(&rendered).is_absolute());
+        assert_eq!(
+            Path::new("/base").join(&rendered),
+            Path::new("/base/__SEP__tmp__SEP__evil/__SEP_DRIVE_COLON__")
+        );
     }
 }

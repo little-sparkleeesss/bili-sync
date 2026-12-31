@@ -30,16 +30,22 @@ impl ValidationFilter {
             .map(|offset| VideoStatus::query_builder().subtask_succeeded(offset))
             .reduce(|acc, expr| acc.and(expr))
             .expect("5 subtask expressions");
+        let completed_locked = video::Column::IsLocked.eq(true).and(succeeded_expr.clone());
         let locked_unfinished = video::Column::IsLocked.eq(true).and(succeeded_expr.not());
         match self {
             ValidationFilter::Invalid => video::Column::Valid.eq(false),
+            // 跳过: 有效但不需要下载(且不是已完成且被锁定的章节), 或锁定且尚未完成
             ValidationFilter::Skipped => video::Column::Valid
                 .eq(true)
-                .and(video::Column::ShouldDownload.eq(false).or(locked_unfinished)),
-            ValidationFilter::Normal => video::Column::Valid
-                .eq(true)
-                .and(video::Column::ShouldDownload.eq(true))
-                .and(locked_unfinished.not()),
+                .and(video::Column::ShouldDownload.eq(false).or(locked_unfinished))
+                .and(completed_locked.not()),
+            // 正常: 有效且需要下载, 或已完成但被上游重新上锁(本地 CBZ 仍有效), 且不是锁定未完成
+            ValidationFilter::Normal => video::Column::Valid.eq(true).and(
+                video::Column::ShouldDownload
+                    .eq(true)
+                    .or(completed_locked)
+                    .and(locked_unfinished.not()),
+            ),
         }
     }
 }
@@ -183,6 +189,12 @@ mod tests {
             ("free", true, true, false, 0i64),
             ("locked-unfilled", true, true, true, 0i64),
             ("completed-then-relocked", true, true, true, completed),
+            // 已完成但 should_download=false(如 CBZ 曾暂时缺失被置 false): 锁定与否都仍属正常
+            ("completed-relocked-skipped", true, false, true, completed),
+            // 已完成且未锁定但 should_download=false: 仍按跳过处理
+            ("completed-unlocked-skipped", true, false, false, completed),
+            // 锁定未完成且 should_download=false: 仍按跳过处理
+            ("locked-unfinished-skipped", true, false, true, 0i64),
             // 重试耗尽置了 completed 位但子任务 4 仍为失败状态(= 4), 没有 CBZ, 仍算锁定未完成
             (
                 "exhausted-retry-relocked",
@@ -192,6 +204,7 @@ mod tests {
                 0x8000_0000 | (4 << 12) | 0x7f,
             ),
             ("rule-skipped", true, false, false, 0i64),
+            ("invalid-completed-locked", false, false, true, completed),
         ];
         let mut ids = Vec::new();
         for (label, valid, should_download, is_locked, download_status) in cases {
@@ -236,10 +249,19 @@ mod tests {
                 skipped_labels.push(*label);
             }
         }
-        assert_eq!(normal_labels, vec!["free", "completed-then-relocked"]);
+        assert_eq!(
+            normal_labels,
+            vec!["free", "completed-then-relocked", "completed-relocked-skipped"]
+        );
         assert_eq!(
             skipped_labels,
-            vec!["locked-unfilled", "exhausted-retry-relocked", "rule-skipped"]
+            vec![
+                "locked-unfilled",
+                "completed-unlocked-skipped",
+                "locked-unfinished-skipped",
+                "exhausted-retry-relocked",
+                "rule-skipped"
+            ]
         );
 
         drop(db);

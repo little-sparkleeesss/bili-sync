@@ -72,7 +72,7 @@ mod tests {
                 template
                     .path_safe_render("test_path_unix", &json!({"title": "关注/永雏塔菲喵"}))
                     .unwrap(),
-                "关注_永雏塔菲_test_a"
+                "关注_永雏塔菲/test/a"
             );
             assert_eq!(
                 template
