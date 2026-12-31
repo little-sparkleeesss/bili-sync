@@ -650,11 +650,10 @@ async fn full_sync_manga_episodes(
 
 /// 全量同步移除章节后的本地清理.
 ///
-/// 漫画源会在清理 staging 前读取各被移除章节的 previous CBZ marker(候选目录包含当前漫画源
-/// 目录与由 `video.path` 推导的旧作品目录), 再清理这些目录下对应章节的 `.pages/<ep_id>`;
-/// 当 `delete_local` 为 true 时, 把当前路径与 marker 指向的旧 CBZ 一并交给
-/// `remove_synced_local_paths` 删除(若为 false 则不删除任何本地文件). 非漫画源不读取 marker,
-/// 也不做 staging 清理.
+/// 漫画源会清理当前漫画源目录与由 `video.path` 推导的旧作品目录下对应章节的
+/// `.pages/<ep_id>`; 当 `delete_local` 为 true 时, 把当前被移除章节的路径交给
+/// `remove_synced_local_paths` 删除(若为 false 则不删除任何本地文件).
+/// 非漫画源不做 staging 清理.
 async fn cleanup_removed_source_videos(
     removed: &[(i32, String, String)],
     manga_series_dir: Option<&std::path::Path>,
@@ -662,24 +661,10 @@ async fn cleanup_removed_source_videos(
     db: &DatabaseConnection,
 ) -> Option<Vec<String>> {
     let is_manga = manga_series_dir.is_some();
-    let mut previous_entries: Vec<(i32, String)> = Vec::new();
     if let Some(series_dir) = manga_series_dir {
-        let old_paths: HashSet<&str> = removed.iter().map(|(_, path, _)| path.trim()).collect();
-        let mut seen_previous: HashSet<String> = HashSet::new();
         let mut staging_targets: Vec<(String, Vec<PathBuf>)> = Vec::with_capacity(removed.len());
-        for (id, path, bvid) in removed {
+        for (_, path, bvid) in removed {
             let dirs = manga_candidate_series_dirs(Some(series_dir), path);
-            for dir in &dirs {
-                if let Some(previous) = crate::manga_download::read_previous_cbz_marker_for_episode(dir, bvid).await {
-                    let previous = previous.trim().to_string();
-                    if !previous.is_empty()
-                        && !old_paths.contains(previous.as_str())
-                        && seen_previous.insert(previous.clone())
-                    {
-                        previous_entries.push((*id, previous));
-                    }
-                }
-            }
             staging_targets.push((bvid.clone(), dirs));
         }
         // 被移除章节的暂存目录无论是否删除本地 CBZ 都一并清理
@@ -692,8 +677,7 @@ async fn cleanup_removed_source_videos(
     if !delete_local {
         return None;
     }
-    let mut entries: Vec<(i32, String)> = removed.iter().map(|(id, path, _)| (*id, path.clone())).collect();
-    entries.extend(previous_entries);
+    let entries: Vec<(i32, String)> = removed.iter().map(|(id, path, _)| (*id, path.clone())).collect();
     Some(remove_synced_local_paths(entries, is_manga, db).await)
 }
 
@@ -1565,7 +1549,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_sync_cleanup_removes_staging_and_previous_cbz() {
+    async fn full_sync_cleanup_removes_staging_and_current_cbz() {
         let (dir, db) = setup_db("full-sync-cleanup").await;
         let current_series_dir = dir.join("new-series");
         let old_series_dir = dir.join("old-series");
@@ -1576,85 +1560,30 @@ mod tests {
             tokio::fs::create_dir_all(staging).await.unwrap();
             tokio::fs::write(staging.join("0001.jpg"), b"x").await.unwrap();
         }
-        let new_cbz = old_series_dir.join("Specials").join("new.cbz");
-        let old_cbz = old_series_dir.join("Specials").join("old.cbz");
-        tokio::fs::create_dir_all(new_cbz.parent().unwrap()).await.unwrap();
-        tokio::fs::write(&new_cbz, b"new").await.unwrap();
-        tokio::fs::write(&old_cbz, b"old").await.unwrap();
-        let old_cbz_str = old_cbz.to_string_lossy().to_string();
-        tokio::fs::write(old_staging.join(".previous_cbz"), old_cbz_str.as_bytes())
-            .await
-            .unwrap();
+        let current_cbz = old_series_dir.join("Specials").join("new.cbz");
+        tokio::fs::create_dir_all(current_cbz.parent().unwrap()).await.unwrap();
+        tokio::fs::write(&current_cbz, b"new").await.unwrap();
 
-        let removed = vec![(1, new_cbz.to_string_lossy().to_string(), ep_bvid.to_string())];
+        let removed = vec![(1, current_cbz.to_string_lossy().to_string(), ep_bvid.to_string())];
         let warnings = cleanup_removed_source_videos(&removed, Some(&current_series_dir), true, &db)
             .await
             .expect("delete_local=true should return warnings vec");
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert!(!current_staging.exists(), "current source staging should be cleaned");
         assert!(!old_staging.exists(), "old source staging should be cleaned");
-        assert!(!new_cbz.exists(), "current cbz should be deleted");
-        assert!(!old_cbz.exists(), "previous cbz from marker should be deleted");
+        assert!(!current_cbz.exists(), "current cbz should be deleted");
 
-        // delete_local=false: staging 仍清理, 但当前与 previous CBZ 都保留, 且不返回 warnings
+        // delete_local=false: staging 仍清理, 但当前 CBZ 保留, 且不返回 warnings
         tokio::fs::create_dir_all(&old_staging).await.unwrap();
         tokio::fs::write(old_staging.join("0001.jpg"), b"x").await.unwrap();
-        tokio::fs::write(old_staging.join(".previous_cbz"), old_cbz_str.as_bytes())
-            .await
-            .unwrap();
-        tokio::fs::write(&new_cbz, b"new").await.unwrap();
-        tokio::fs::write(&old_cbz, b"old").await.unwrap();
+        tokio::fs::write(&current_cbz, b"new").await.unwrap();
         let warnings = cleanup_removed_source_videos(&removed, Some(&current_series_dir), false, &db).await;
         assert!(warnings.is_none());
         assert!(
             !old_staging.exists(),
             "staging should be cleaned even when delete_local=false"
         );
-        assert!(new_cbz.exists(), "current cbz must be kept when delete_local=false");
-        assert!(old_cbz.exists(), "previous cbz must be kept when delete_local=false");
-
-        drop(db);
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn full_sync_cleanup_warns_on_shared_previous_cbz() {
-        let (dir, db) = setup_db("full-sync-shared-prev").await;
-        let series_dir = dir.join("series");
-        let ep_bvid = "sp4002";
-        let new_cbz = series_dir.join("new.cbz");
-        let old_cbz = series_dir.join("old.cbz");
-        tokio::fs::create_dir_all(&series_dir).await.unwrap();
-        tokio::fs::write(&new_cbz, b"new").await.unwrap();
-        tokio::fs::write(&old_cbz, b"old").await.unwrap();
-        let old_cbz_str = old_cbz.to_string_lossy().to_string();
-        // 另一条视频记录仍引用旧 CBZ 路径, 删除时应跳过并给出 warning
-        video::Entity::insert(video::ActiveModel {
-            bvid: Set("other-row".to_string()),
-            path: Set(old_cbz_str.clone()),
-            ..base_video_active_model()
-        })
-        .exec(&db)
-        .await
-        .unwrap();
-        let staging = series_dir.join(".pages").join(ep_bvid);
-        tokio::fs::create_dir_all(&staging).await.unwrap();
-        tokio::fs::write(staging.join(".previous_cbz"), old_cbz_str.as_bytes())
-            .await
-            .unwrap();
-
-        let removed = vec![(999, new_cbz.to_string_lossy().to_string(), ep_bvid.to_string())];
-        let warnings = cleanup_removed_source_videos(&removed, Some(&series_dir), true, &db)
-            .await
-            .expect("delete_local=true should return warnings vec");
-        assert_eq!(warnings.len(), 1, "shared previous cbz must warn: {warnings:?}");
-        assert!(
-            warnings[0].contains(&old_cbz_str) && warnings[0].contains("跳过删除"),
-            "warning must mention skipped path: {warnings:?}"
-        );
-        assert!(old_cbz.exists(), "shared previous cbz must be kept");
-        assert!(!new_cbz.exists(), "current cbz should be deleted");
-        assert!(!staging.exists(), "staging should be cleaned");
+        assert!(current_cbz.exists(), "current cbz must be kept when delete_local=false");
 
         drop(db);
         let _ = tokio::fs::remove_dir_all(&dir).await;

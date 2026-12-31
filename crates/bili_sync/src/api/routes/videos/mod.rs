@@ -312,16 +312,6 @@ async fn remove_manga_cbz_warning(path: &str, video_id: i32, db: &DatabaseConnec
     }
 }
 
-async fn remove_previous_manga_cbz_warning(path: &str, video_id: i32, db: &DatabaseConnection) -> Option<String> {
-    match crate::manga_download::remove_manga_cbz_if_exists(path, Some(video_id), db).await {
-        Ok(crate::manga_download::RemovalOutcome::SkippedShared) => {
-            Some(format!("旧本地路径仍被其它视频记录引用，已跳过删除: {path}"))
-        }
-        Ok(crate::manga_download::RemovalOutcome::Removed | crate::manga_download::RemovalOutcome::Missing) => None,
-        Err(error) => Some(format!("{:#}", error)),
-    }
-}
-
 pub async fn clear_and_reset_video_status(
     Path(id): Path<i32>,
     Extension(db): Extension<DatabaseConnection>,
@@ -345,40 +335,15 @@ pub async fn clear_and_reset_video_status(
         .await?;
     txn.commit().await?;
     let video_info = video_info.try_into_model()?;
-    // 漫画章节在清理 staging 前读取 previous CBZ marker, 再清理当前源目录与旧源目录
-    // (由 video.path 推导)下的 .pages/<ep_id> 暂存目录, 避免特典改名后旧 CBZ 成为孤儿;
-    // 非漫画视频不读取 marker 也不清理 staging.
-    let mut previous_paths = Vec::new();
+    // 漫画章节清理当前源目录与旧源目录(由 video.path 推导)下的 .pages/<ep_id> 暂存目录;
+    // 非漫画视频不清理 staging.
     if manga_id.is_some() {
         let series_dirs = manga_series_dirs_for_video(manga_id, &old_path, &db).await;
-        let old_path_trimmed = old_path.trim();
-        let mut seen_previous = HashSet::new();
-        for dir in &series_dirs {
-            if let Some(previous) = crate::manga_download::read_previous_cbz_marker_for_episode(dir, &bvid).await {
-                let previous = previous.trim().to_string();
-                if !previous.is_empty() && previous != old_path_trimmed && seen_previous.insert(previous.clone()) {
-                    previous_paths.push(previous);
-                }
-            }
-        }
         for dir in &series_dirs {
             crate::manga_download::cleanup_staging_dir(dir, &bvid).await;
         }
     }
-    let mut warnings = Vec::new();
-    if let Some(warning) = remove_manga_cbz_warning(&old_path, id, &db).await {
-        warnings.push(warning);
-    }
-    for previous in previous_paths {
-        if let Some(warning) = remove_previous_manga_cbz_warning(&previous, id, &db).await {
-            warnings.push(warning);
-        }
-    }
-    let warning = if warnings.is_empty() {
-        None
-    } else {
-        Some(warnings.join("; "))
-    };
+    let warning = remove_manga_cbz_warning(&old_path, id, &db).await;
     Ok(ApiResponse::ok(ClearAndResetVideoStatusResponse {
         warning,
         video: VideoInfo {
@@ -1566,27 +1531,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_and_reset_deletes_previous_cbz_and_cleans_old_source_staging() {
-        let (dir, db) = setup_test_db("clear-reset-previous").await;
+    async fn clear_and_reset_cleans_old_source_staging() {
+        let (dir, db) = setup_test_db("clear-reset-old-staging").await;
         let current_series_dir = dir.join("new-series");
         let old_series_dir = dir.join("old-series");
         let ep_bvid = "sp5001";
         // 旧目录 Specials/ 下的 CBZ 路径可推导回旧作品根目录
-        let new_cbz = old_series_dir.join("Specials").join("new.cbz");
-        let old_cbz = old_series_dir.join("Specials").join("old.cbz");
-        tokio::fs::create_dir_all(new_cbz.parent().unwrap()).await.unwrap();
-        tokio::fs::write(&new_cbz, b"new").await.unwrap();
-        tokio::fs::write(&old_cbz, b"old").await.unwrap();
+        let current_cbz = old_series_dir.join("Specials").join("new.cbz");
+        tokio::fs::create_dir_all(current_cbz.parent().unwrap()).await.unwrap();
+        tokio::fs::write(&current_cbz, b"new").await.unwrap();
         let old_staging = old_series_dir.join(".pages").join(ep_bvid);
         let current_staging = current_series_dir.join(".pages").join(ep_bvid);
         for staging in [&old_staging, &current_staging] {
             tokio::fs::create_dir_all(staging).await.unwrap();
             tokio::fs::write(staging.join("0001.jpg"), b"x").await.unwrap();
         }
-        let old_cbz_str = old_cbz.to_string_lossy().to_string();
-        tokio::fs::write(old_staging.join(".previous_cbz"), old_cbz_str.as_bytes())
-            .await
-            .unwrap();
 
         let manga_id = insert_manga_source(&db, 120, current_series_dir.to_str().unwrap()).await;
         let inserted = video::Entity::insert(video::ActiveModel {
@@ -1595,7 +1554,7 @@ mod tests {
             manga_id: Set(Some(manga_id)),
             single_page: Set(Some(false)),
             download_status: Set(i64::from(VideoStatus::from([STATUS_OK; 5]))),
-            path: Set(new_cbz.to_string_lossy().to_string()),
+            path: Set(current_cbz.to_string_lossy().to_string()),
             ..base_video_active_model()
         })
         .exec(&db)
@@ -1608,8 +1567,7 @@ mod tests {
             .unwrap();
         let json = serde_json::to_value(resp).unwrap();
         assert_eq!(json["data"]["warning"], serde_json::Value::Null, "resp: {json}");
-        assert!(!new_cbz.exists(), "current cbz should be deleted");
-        assert!(!old_cbz.exists(), "previous cbz from marker should be deleted");
+        assert!(!current_cbz.exists(), "current cbz should be deleted");
         assert!(!old_staging.exists(), "old source staging should be cleaned");
         assert!(!current_staging.exists(), "current source staging should be cleaned");
         let stored = video::Entity::find_by_id(inserted.last_insert_id)
@@ -1617,64 +1575,26 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored.path, new_cbz.to_string_lossy(), "DB path should be preserved");
-
-        drop(db);
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn clear_and_reset_warns_when_previous_cbz_is_shared() {
-        let (dir, db) = setup_test_db("clear-reset-previous-shared").await;
-        let series_dir = dir.join("series");
-        let manga_id = insert_manga_source(&db, 121, series_dir.to_str().unwrap()).await;
-        let old_cbz = series_dir.join("old.cbz");
-        let new_cbz = series_dir.join("new.cbz");
-        tokio::fs::create_dir_all(&series_dir).await.unwrap();
-        tokio::fs::write(&old_cbz, b"old").await.unwrap();
-        tokio::fs::write(&new_cbz, b"new").await.unwrap();
-        let old_cbz_str = old_cbz.to_string_lossy().to_string();
-        // 另一行仍引用旧路径, 删除时应跳过并给出 warning
-        let _other = insert_test_video(&db, Some(manga_id), Some(false), 0, &old_cbz_str).await;
-        let row = insert_test_video(&db, Some(manga_id), Some(false), 0, new_cbz.to_string_lossy().as_ref()).await;
-        let staging = series_dir.join(".pages").join(&row.bvid);
-        tokio::fs::create_dir_all(&staging).await.unwrap();
-        tokio::fs::write(staging.join(".previous_cbz"), old_cbz_str.as_bytes())
-            .await
-            .unwrap();
-
-        let resp = clear_and_reset_video_status(Path(row.id), Extension(db.clone()))
-            .await
-            .unwrap();
-        let json = serde_json::to_value(resp).unwrap();
-        assert!(
-            json["data"]["warning"]
-                .as_str()
-                .is_some_and(|warning| warning.contains("跳过删除") && warning.contains(&old_cbz_str)),
-            "shared previous path must emit skip warning with path, got: {json}"
+        assert_eq!(
+            stored.path,
+            current_cbz.to_string_lossy(),
+            "DB path should be preserved"
         );
-        assert!(old_cbz.exists(), "shared previous cbz must be kept");
-        assert!(!new_cbz.exists(), "current cbz should be deleted");
-        assert!(!staging.exists(), "staging should be cleaned");
 
         drop(db);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]
-    async fn clear_and_reset_non_manga_does_not_read_marker() {
+    async fn clear_and_reset_non_manga_does_not_clean_manga_staging() {
         let (dir, db) = setup_test_db("clear-reset-non-manga").await;
         let video_dir = dir.join("video");
         tokio::fs::create_dir_all(&video_dir).await.unwrap();
         tokio::fs::write(video_dir.join("page.mp4"), b"x").await.unwrap();
-        // 在 video.path 推导出的目录中放置看似漫画的 staging marker, 普通视频不应读取或清理它
-        let old_cbz = dir.join("old.cbz");
-        tokio::fs::write(&old_cbz, b"keep").await.unwrap();
+        // 在 video.path 推导出的目录中放置看似漫画的 staging, 普通视频不应清理它
         let staging = dir.join(".pages").join("normal-bvid");
         tokio::fs::create_dir_all(&staging).await.unwrap();
-        tokio::fs::write(staging.join(".previous_cbz"), old_cbz.to_string_lossy().as_bytes())
-            .await
-            .unwrap();
+        tokio::fs::write(staging.join("0001.jpg"), b"x").await.unwrap();
         let row = video::Entity::insert(video::ActiveModel {
             bvid: Set("normal-bvid".to_string()),
             name: Set("普通视频".to_string()),
@@ -1694,7 +1614,6 @@ mod tests {
         let json = serde_json::to_value(resp).unwrap();
         assert_eq!(json["data"]["warning"], serde_json::Value::Null, "resp: {json}");
         assert!(!video_dir.exists(), "normal video path should be removed");
-        assert!(old_cbz.exists(), "non-manga video must not read previous marker");
         assert!(staging.exists(), "non-manga video must not clean manga staging");
 
         drop(db);
