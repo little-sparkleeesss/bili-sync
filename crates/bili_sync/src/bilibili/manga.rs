@@ -25,7 +25,7 @@ use futures::Stream;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tracing::{info, warn};
 
 use super::{BiliClient, BiliError, Credential, VideoInfo};
@@ -41,14 +41,15 @@ const SIDECAR_CONCURRENCY: usize = 2;
 pub const MAX_PAGES_PER_CHAPTER: u32 = 2000;
 
 static SIDECAR_SEMAPHORE: Semaphore = Semaphore::const_new(SIDECAR_CONCURRENCY);
-static IDLE_WORKERS: OnceLock<Mutex<Vec<Worker>>> = OnceLock::new();
+/// 空闲 worker 池: 使用同步互斥锁, 临界区只做 push/pop/len, 绝不跨 `.await` 持锁.
+static IDLE_WORKERS: OnceLock<std::sync::Mutex<Vec<Worker>>> = OnceLock::new();
 /// 尚未补扣的限流令牌欠账(挂在进程级计数上, 即使 worker 因异常销毁也不会丢失欠账).
 static PENDING_RATE_DEBT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 签名器落盘互斥锁: 每次启动 sidecar 前校验文件与内嵌版本一致, 避免外部删除/损坏后永久失败.
 static MANGA_SIGNER_LOCK: Mutex<()> = Mutex::const_new(());
 
-fn idle_workers() -> &'static Mutex<Vec<Worker>> {
-    IDLE_WORKERS.get_or_init(|| Mutex::new(Vec::new()))
+fn idle_workers() -> &'static std::sync::Mutex<Vec<Worker>> {
+    IDLE_WORKERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 /// 漫画签名器落盘目录(CONFIG_DIR/tools/manga/).
@@ -251,9 +252,72 @@ impl Worker {
             next_id: 1,
         })
     }
+}
 
+/// 可放入空闲池的 worker 抽象(便于单测使用假 worker 验证池上限与许可释放顺序).
+trait PoolItem {
+    fn is_alive(&mut self) -> bool;
+    fn kill(&mut self);
+}
+
+impl PoolItem for Worker {
     fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+/// worker 池的 RAII guard: 同时持有 worker 与并发许可.
+///
+/// 所有退出路径(正常返回、`?` 提前返回、panic 展开、future 取消)都会在 `Drop::drop` 中
+/// 先把健康 worker 归还 `IDLE_WORKERS`, 随后字段 `_permit` 才 drop 释放许可, 消除"许可已释放
+/// 但 worker 尚未入池"导致新调用方重复新建进程的窗口.
+struct PoolGuard<'a, T: PoolItem> {
+    // 字段声明顺序很关键: Drop::drop 执行完后按声明顺序 drop 字段,
+    // worker 先于 _permit 释放, 保证未入池(死亡/池满)时也是先 kill 子进程再释放许可.
+    worker: Option<T>,
+    _permit: Option<SemaphorePermit<'a>>,
+    pool: &'a std::sync::Mutex<Vec<T>>,
+    capacity: usize,
+}
+
+impl<'a, T: PoolItem> PoolGuard<'a, T> {
+    fn new(worker: T, permit: SemaphorePermit<'a>, pool: &'a std::sync::Mutex<Vec<T>>, capacity: usize) -> Self {
+        Self {
+            worker: Some(worker),
+            _permit: Some(permit),
+            pool,
+            capacity,
+        }
+    }
+
+    fn worker_mut(&mut self) -> &mut T {
+        self.worker.as_mut().expect("pool guard always holds a worker")
+    }
+
+    /// 丢弃已损坏/超时的 worker: kill 后不归还池中, 许可仍由 guard 统一释放.
+    fn discard(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            worker.kill();
+        }
+    }
+}
+
+impl<T: PoolItem> Drop for PoolGuard<'_, T> {
+    fn drop(&mut self) {
+        // 未入池(已死亡或池满)时 worker 在 if 块结束时 drop: Worker::Drop 会 start_kill,
+        // 随后字段 _permit 才 drop 释放许可.
+        if let Some(mut worker) = self.worker.take()
+            && worker.is_alive()
+        {
+            let mut idle = self.pool.lock().unwrap_or_else(|error| error.into_inner());
+            if idle.len() < self.capacity {
+                idle.push(worker);
+            }
+        }
     }
 }
 
@@ -322,18 +386,15 @@ fn build_request_line(
     envelope.insert("cmd".to_string(), json!(command));
     envelope.insert("args".to_string(), args);
     let cookie = cookie_header(credential);
-    if !cookie.is_empty() {
-        envelope.insert("cookie".to_string(), Value::String(cookie));
-    }
-    if !credential.buvid3.is_empty() {
-        envelope.insert("buvid3".to_string(), Value::String(credential.buvid3.clone()));
-    }
-    if let Some(proxy) = proxy.filter(|value| !value.is_empty()) {
-        envelope.insert("proxy".to_string(), Value::String(proxy.to_string()));
-    }
-    if let Some(no_proxy) = no_proxy.filter(|value| !value.is_empty()) {
-        envelope.insert("no_proxy".to_string(), Value::String(no_proxy.to_string()));
-    }
+    // 四个会话字段始终显式下发(空值为 ""): sidecar 只覆盖"存在且为 string"的字段,
+    // 省略会让常驻 worker 保留上一次请求的 cookie/buvid3/proxy/no_proxy.
+    envelope.insert("cookie".to_string(), Value::String(cookie));
+    envelope.insert("buvid3".to_string(), Value::String(credential.buvid3.clone()));
+    envelope.insert("proxy".to_string(), Value::String(proxy.unwrap_or("").to_string()));
+    envelope.insert(
+        "no_proxy".to_string(),
+        Value::String(no_proxy.unwrap_or("").to_string()),
+    );
     Ok(Value::Object(envelope).to_string())
 }
 
@@ -447,36 +508,27 @@ async fn run_sidecar_once(command: &str, args: &Value, context: &MangaContext<'_
         .await
         .map_err(|_| anyhow!("漫画签名器并发控制已关闭"))?;
     let mut worker = {
-        let mut idle = idle_workers().lock().await;
+        let mut idle = idle_workers().lock().unwrap_or_else(|error| error.into_inner());
         idle.pop()
     };
     if worker.as_mut().is_some_and(|w| !w.is_alive()) {
         worker = None;
     }
-    let mut worker = match worker {
+    let worker = match worker {
         Some(worker) => worker,
         None => Worker::spawn()
             .await
             .map_err(|error| worker_io_err(format!("启动签名器失败: {error:#}")))?,
     };
 
-    // 若此处被取消(future drop), worker 未归还池中, Drop 会自动 kill 子进程, 不会泄漏.
-    let result = execute_on_worker(&mut worker, command, args, context).await;
-    drop(permit);
-
-    match result {
-        Ok(value) => {
-            if worker.is_alive() {
-                idle_workers().lock().await.push(worker);
-            }
-            Ok(value)
-        }
+    // RAII guard 保证任何退出路径(正常返回, 提前返回, panic 展开, future 取消)都先归还 worker 再释放 permit.
+    let mut guard = PoolGuard::new(worker, permit, idle_workers(), SIDECAR_CONCURRENCY);
+    match execute_on_worker(guard.worker_mut(), command, args, context).await {
+        Ok(value) => Ok(value),
         Err(error) => {
             if error.downcast_ref::<WorkerIoError>().is_some() {
-                let _ = worker.child.start_kill();
-            } else if worker.is_alive() {
-                // 业务错误或风控错误说明进程协议仍然健康, 归还池中复用.
-                idle_workers().lock().await.push(worker);
+                // 进程级异常(超时/IO/EOF/协议损坏): kill 且不推回池, 由 run_sidecar 换新 worker 重试一次.
+                guard.discard();
             }
             Err(error)
         }
@@ -487,7 +539,7 @@ async fn run_sidecar_once(command: &str, args: &Value, context: &MangaContext<'_
 ///
 /// 签名器的 `proxyAgent` 只支持 HTTP CONNECT(http/https); 当 `ALL_PROXY` 指向 SOCKS 代理
 /// (例如 `ALL_PROXY=socks5://...`)时跳过该值继续找 HTTP(S) 代理, 避免泄露直连或报错.
-fn effective_proxy_env() -> Option<String> {
+pub(crate) fn effective_proxy_env() -> Option<String> {
     [
         "MANGA_PROXY",
         "HTTPS_PROXY",
@@ -532,7 +584,7 @@ fn is_http_proxy_url(value: &str) -> bool {
 }
 
 /// 传给签名器的代理排除列表: 优先 `MANGA_NO_PROXY`, 否则复用标准的 `NO_PROXY/no_proxy`.
-fn effective_no_proxy_env() -> Option<String> {
+pub(crate) fn effective_no_proxy_env() -> Option<String> {
     ["MANGA_NO_PROXY", "NO_PROXY", "no_proxy"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
@@ -674,14 +726,57 @@ fn json_bool(value: &Value, default: bool) -> bool {
     }
 }
 
+/// 浮点字段兼容: JSON 数字或数字字符串; 非有限值(NaN/Inf)视为缺失.
+fn json_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok().filter(|value| value.is_finite()),
+        _ => None,
+    }
+}
+
+/// 整数字段兼容: JSON 数字或数字字符串.
+fn json_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
 fn parse_pubtime(raw: &str) -> Option<DateTime<Utc>> {
-    // 站点返回 "2026-09-07 12:01:01"(北京时间, 无时区)
-    let naive = NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
-    let beijing = FixedOffset::east_opt(8 * 3600).expect("valid beijing offset");
-    beijing
-        .from_local_datetime(&naive)
-        .single()
-        .map(|dt| dt.with_timezone(&Utc))
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // 首选: 站点返回 "2026-09-07 12:01:01"(北京时间, 无时区)
+    if let Ok(naive) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
+        let beijing = FixedOffset::east_opt(8 * 3600).expect("valid beijing offset");
+        if let Some(dt) = beijing.from_local_datetime(&naive).single() {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    // 兼容 RFC3339(带时区偏移或 Z)
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    // 兼容纯数字 Unix 时间戳: 10 位秒或 13 位毫秒
+    if raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        match raw.len() {
+            10 => {
+                if let Ok(seconds) = raw.parse::<i64>() {
+                    return DateTime::from_timestamp(seconds, 0);
+                }
+            }
+            13 => {
+                if let Ok(millis) = raw.parse::<i64>() {
+                    return DateTime::from_timestamp_millis(millis);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// 解析章节发布时间; 缺失或非法时回退到稳定的 UNIX_EPOCH 哨兵值(绝不用 `Utc::now()`, 避免推高 `latest_row_at`).
@@ -759,15 +854,15 @@ fn parse_comic_detail_value(result: &Value, comic_id: &str) -> Result<MangaComic
         let pubtime = resolve_pubtime(item["pub_time"].as_str().unwrap_or_default(), comic_id, ep_id);
         episodes.push(MangaEpisode {
             ep_id: ep_id.to_string(),
-            ord: item["ord"].as_f64().unwrap_or_default(),
+            ord: json_f64(&item["ord"]).unwrap_or_default(),
             title: item["title"].as_str().unwrap_or_default().to_string(),
             short_title: item["short_title"].as_str().unwrap_or_default().to_string(),
             image_count: json_u32(&item["image_count"]).unwrap_or_default(),
             is_locked: json_bool(&item["is_locked"], false),
             pubtime,
             cover: normalize_cover_url(item["cover"].as_str().unwrap_or_default().to_string()),
-            extra: item["extra"].as_i64().unwrap_or_default(),
-            ep_type: item["type"].as_i64().unwrap_or_default(),
+            extra: json_i64(&item["extra"]).unwrap_or_default(),
+            ep_type: json_i64(&item["type"]).unwrap_or_default(),
         });
     }
 
@@ -808,6 +903,15 @@ fn parse_chapter_pages_value(result: &Value, ep_id: &str) -> Result<(Vec<MangaPa
         let raw_url = item["url"].as_str().unwrap_or_default().trim().to_string();
         if raw_url.is_empty() {
             bail!("漫画章节 {ep_id} 第{}页缺少下载地址", index + 1);
+        }
+        let valid_url =
+            reqwest::Url::parse(&raw_url).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host());
+        if !valid_url {
+            bail!(
+                "漫画章节 {ep_id} 第{}页下载地址不是合法的 http(s) 绝对 URL: {}",
+                index + 1,
+                short_url(&raw_url)
+            );
         }
         pages.push(MangaPage {
             url: raw_url,
@@ -1439,7 +1543,7 @@ mod tests {
         assert_eq!(parsed["proxy"], json!("http://127.0.0.1:7890"));
         assert_eq!(parsed["no_proxy"], json!("localhost"));
 
-        // 空凭据不附带空 cookie/buvid3
+        // 空凭据/无代理也必须显式下发四个空字符串, 覆盖常驻 worker 上一次的会话字段
         let empty = build_request_line(
             8,
             "comic-detail",
@@ -1450,8 +1554,298 @@ mod tests {
         )
         .unwrap();
         let parsed: Value = serde_json::from_str(&empty).unwrap();
-        assert!(parsed.get("cookie").is_none());
-        assert!(parsed.get("buvid3").is_none());
-        assert!(parsed.get("proxy").is_none());
+        assert_eq!(parsed["cookie"], json!(""));
+        assert_eq!(parsed["buvid3"], json!(""));
+        assert_eq!(parsed["proxy"], json!(""));
+        assert_eq!(parsed["no_proxy"], json!(""));
+
+        let blank = build_request_line(
+            9,
+            "comic-detail",
+            &json!({ "comic_id": "1" }),
+            &Credential::default(),
+            Some(""),
+            Some(""),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&blank).unwrap();
+        assert_eq!(parsed["proxy"], json!(""));
+        assert_eq!(parsed["no_proxy"], json!(""));
+    }
+
+    #[test]
+    fn parse_pubtime_supports_legacy_rfc3339_and_timestamps() {
+        let legacy = parse_pubtime("2026-09-07 12:01:01").unwrap();
+        assert_eq!(
+            legacy,
+            chrono::NaiveDate::from_ymd_opt(2026, 9, 7)
+                .unwrap()
+                .and_hms_opt(4, 1, 1)
+                .unwrap()
+                .and_utc()
+        );
+        assert_eq!(parse_pubtime(" 2026-09-07 12:01:01 "), Some(legacy));
+        assert_eq!(parse_pubtime("2026-09-07T12:01:01+08:00"), Some(legacy));
+        assert_eq!(parse_pubtime("2026-09-07T04:01:01Z"), Some(legacy));
+
+        let seconds = parse_pubtime("1757246461").unwrap();
+        assert_eq!(seconds, DateTime::from_timestamp(1757246461, 0).unwrap());
+        let millis = parse_pubtime("1757246461000").unwrap();
+        assert_eq!(millis, seconds);
+
+        assert!(parse_pubtime("").is_none());
+        assert!(parse_pubtime("invalid").is_none());
+        assert!(parse_pubtime("123").is_none());
+        assert!(parse_pubtime("12345678901234").is_none());
+        assert!(parse_pubtime("-1").is_none());
+        assert_eq!(resolve_pubtime("invalid", "1", 2), DateTime::<Utc>::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn parse_chapter_pages_validates_url_scheme_and_host() {
+        for url in [
+            "https://mangaup.hdslb.com/a.jpg?token=1",
+            "http://mangaup.hdslb.com/b.jpg",
+        ] {
+            let (pages, _) = parse_chapter_pages_value(&json!({ "pages": [{ "url": url }] }), "1").unwrap();
+            assert_eq!(pages[0].url, url);
+        }
+        for url in [
+            "//i0.hdslb.com/x.jpg",
+            "file:///x",
+            "not a url",
+            "ftp://example.com/x.jpg",
+            "https://",
+            "",
+        ] {
+            assert!(
+                parse_chapter_pages_value(&json!({ "pages": [{ "url": url }] }), "1").is_err(),
+                "should reject url: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_comic_detail_accepts_numeric_string_fields() {
+        let mut value = sample_comic_detail();
+        value["ep_list"][0]["ord"] = json!("12");
+        value["ep_list"][0]["extra"] = json!("0");
+        value["ep_list"][0]["type"] = json!("0");
+        let comic = parse_comic_detail_value(&value, "1").unwrap();
+        assert_eq!(comic.episodes[0].ord, 12.0);
+        assert!(!comic.episodes[0].is_special());
+        assert_eq!(comic.episodes[0].episode_number(), Some(12));
+
+        value["ep_list"][0]["ord"] = Value::Null;
+        let comic = parse_comic_detail_value(&value, "1").unwrap();
+        assert_eq!(comic.episodes[0].ord, 0.0);
+        assert!(comic.episodes[0].is_special());
+
+        value["ep_list"][0]["ord"] = json!(12.5);
+        let comic = parse_comic_detail_value(&value, "1").unwrap();
+        assert!(comic.episodes[0].is_special());
+
+        value["ep_list"][0]["ord"] = json!(12);
+        value["ep_list"][0]["extra"] = json!("1");
+        let comic = parse_comic_detail_value(&value, "1").unwrap();
+        assert!(comic.episodes[0].is_special());
+        assert_eq!(comic.episodes[0].extra, 1);
+
+        value["ep_list"][0]["extra"] = json!("0");
+        value["ep_list"][0]["type"] = json!("2");
+        let comic = parse_comic_detail_value(&value, "1").unwrap();
+        assert!(comic.episodes[0].is_special());
+        assert_eq!(comic.episodes[0].ep_type, 2);
+
+        value["ep_list"][0]["type"] = json!("0");
+        value["ep_list"][0]["ord"] = json!("abc");
+        let comic = parse_comic_detail_value(&value, "1").unwrap();
+        assert_eq!(comic.episodes[0].ord, 0.0);
+        assert!(comic.episodes[0].is_special());
+
+        assert_eq!(json_f64(&json!("NaN")), None);
+        assert_eq!(json_f64(&json!("inf")), None);
+        assert_eq!(json_f64(&json!(3.5)), Some(3.5));
+        assert_eq!(json_f64(&json!(" 4.25 ")), Some(4.25));
+        assert_eq!(json_i64(&json!(" -7 ")), Some(-7));
+        assert_eq!(json_i64(&Value::Null), None);
+    }
+
+    #[derive(Debug)]
+    struct FakeWorker {
+        id: usize,
+        alive: bool,
+        killed: bool,
+        semaphore: Option<std::sync::Arc<Semaphore>>,
+        alive_checked_while_permit_held: bool,
+        dropped_while_permit_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FakeWorker {
+        fn new(id: usize) -> Self {
+            Self {
+                id,
+                alive: true,
+                killed: false,
+                semaphore: None,
+                alive_checked_while_permit_held: false,
+                dropped_while_permit_held: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+
+        fn observing(id: usize, semaphore: std::sync::Arc<Semaphore>) -> Self {
+            let mut worker = Self::new(id);
+            worker.semaphore = Some(semaphore);
+            worker
+        }
+    }
+
+    impl PoolItem for FakeWorker {
+        fn is_alive(&mut self) -> bool {
+            if let Some(semaphore) = self.semaphore.as_ref() {
+                self.alive_checked_while_permit_held = semaphore.try_acquire().is_err();
+            }
+            self.alive
+        }
+
+        fn kill(&mut self) {
+            self.killed = true;
+            self.alive = false;
+        }
+    }
+
+    impl Drop for FakeWorker {
+        fn drop(&mut self) {
+            if let Some(semaphore) = self.semaphore.as_ref()
+                && semaphore.try_acquire().is_err()
+            {
+                self.dropped_while_permit_held
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_guard_returns_worker_before_releasing_permit() {
+        let semaphore = std::sync::Arc::new(Semaphore::new(1));
+        let pool = std::sync::Mutex::new(Vec::new());
+        let permit = semaphore.acquire().await.unwrap();
+        let worker = FakeWorker::observing(1, std::sync::Arc::clone(&semaphore));
+        drop(PoolGuard::new(worker, permit, &pool, 1));
+
+        let idle = pool.lock().unwrap();
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].id, 1);
+        assert!(idle[0].alive_checked_while_permit_held);
+        assert!(!idle[0].killed);
+        drop(idle);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn pool_guard_discard_dead_and_full_pool_behavior() {
+        let semaphore = std::sync::Arc::new(Semaphore::new(1));
+        let pool = std::sync::Mutex::new(Vec::new());
+
+        // discard: kill 且不入池, 许可释放
+        let permit = semaphore.acquire().await.unwrap();
+        let mut guard = PoolGuard::new(FakeWorker::new(1), permit, &pool, 1);
+        guard.discard();
+        drop(guard);
+        assert!(pool.lock().unwrap().is_empty());
+        assert_eq!(semaphore.available_permits(), 1);
+
+        // 已死亡 worker 不入池
+        let permit = semaphore.acquire().await.unwrap();
+        let mut dead = FakeWorker::new(2);
+        dead.alive = false;
+        drop(PoolGuard::new(dead, permit, &pool, 1));
+        assert!(pool.lock().unwrap().is_empty());
+        assert_eq!(semaphore.available_permits(), 1);
+
+        // 池满时丢弃多余 worker: worker 在 permit 释放前 drop
+        pool.lock().unwrap().push(FakeWorker::new(3));
+        let permit = semaphore.acquire().await.unwrap();
+        let worker = FakeWorker::observing(4, std::sync::Arc::clone(&semaphore));
+        let dropped = std::sync::Arc::clone(&worker.dropped_while_permit_held);
+        drop(PoolGuard::new(worker, permit, &pool, 1));
+        let idle = pool.lock().unwrap();
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].id, 3);
+        drop(idle);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn pool_guard_stress_never_exceeds_capacity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let semaphore = Semaphore::new(2);
+        let pool = std::sync::Mutex::new(Vec::new());
+        let next_id = AtomicUsize::new(1);
+        let live = AtomicUsize::new(0);
+        let max_live = AtomicUsize::new(0);
+        let semaphore_ref = &semaphore;
+        let pool_ref = &pool;
+        let next_id_ref = &next_id;
+        let live_ref = &live;
+        let max_live_ref = &max_live;
+        let tasks = (0..100).map(|task_id| async move {
+            let permit = semaphore_ref.acquire().await.unwrap();
+            let worker = {
+                let mut idle = pool_ref.lock().unwrap_or_else(|error| error.into_inner());
+                idle.pop()
+            };
+            let worker = worker.unwrap_or_else(|| FakeWorker::new(next_id_ref.fetch_add(1, Ordering::SeqCst)));
+            let guard = PoolGuard::new(worker, permit, pool_ref, 2);
+            let active = live_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            max_live_ref.fetch_max(active, Ordering::SeqCst);
+            for step in 0..(task_id % 7 + 1) {
+                let idle_len = pool_ref.lock().unwrap_or_else(|error| error.into_inner()).len();
+                assert!(idle_len + live_ref.load(Ordering::SeqCst) <= 2);
+                if step % 2 == 0 {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            live_ref.fetch_sub(1, Ordering::SeqCst);
+            drop(guard);
+        });
+        futures::future::join_all(tasks).await;
+
+        assert!(next_id.load(Ordering::SeqCst) - 1 <= 2);
+        assert!(max_live.load(Ordering::SeqCst) <= 2);
+        assert!(pool.lock().unwrap().len() <= 2);
+        assert_eq!(semaphore.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn pool_guard_cancellation_returns_worker_and_releases_permit() {
+        let semaphore = Semaphore::new(2);
+        let pool = std::sync::Mutex::new(Vec::new());
+        let cancelled = tokio::time::timeout(Duration::from_millis(20), async {
+            let permit = semaphore.acquire().await.unwrap();
+            let worker = {
+                let mut idle = pool.lock().unwrap();
+                idle.pop()
+            };
+            let worker = worker.unwrap_or_else(|| FakeWorker::new(1));
+            let _guard = PoolGuard::new(worker, permit, &pool, 2);
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(cancelled.is_err());
+        assert_eq!(pool.lock().unwrap().len(), 1);
+        assert_eq!(semaphore.available_permits(), 2);
+
+        // 取消后 worker 已回到池中, 后续任务复用而非新建
+        let permit = semaphore.acquire().await.unwrap();
+        let worker = pool.lock().unwrap().pop().expect("worker returned on cancel");
+        assert_eq!(worker.id, 1);
+        drop(PoolGuard::new(worker, permit, &pool, 2));
+        assert_eq!(pool.lock().unwrap().len(), 1);
+        assert_eq!(semaphore.available_permits(), 2);
     }
 }
