@@ -307,10 +307,13 @@ pub async fn clear_and_reset_video_status(
     {
         crate::manga_download::cleanup_staging_dir(std::path::Path::new(&manga.path), &bvid).await;
     }
-    let warning = crate::manga_download::remove_manga_cbz_if_exists(&old_path, Some(id), &db)
-        .await
-        .err()
-        .map(|e| format!("{:#}", e));
+    let warning = match crate::manga_download::remove_manga_cbz_if_exists(&old_path, Some(id), &db).await {
+        Ok(crate::manga_download::RemovalOutcome::SkippedShared) => {
+            Some("本地路径仍被其它视频记录引用，已跳过删除".to_string())
+        }
+        Ok(crate::manga_download::RemovalOutcome::Removed | crate::manga_download::RemovalOutcome::Missing) => None,
+        Err(error) => Some(format!("{:#}", error)),
+    };
     Ok(ApiResponse::ok(ClearAndResetVideoStatusResponse {
         warning,
         video: VideoInfo {
@@ -643,6 +646,22 @@ mod tests {
             status_index,
             status_value,
         }
+    }
+
+    #[test]
+    fn exclude_manga_defaults_to_true_and_explicit_false_is_preserved() {
+        // 省略 exclude_manga 时默认跳过漫画章节/分页
+        let req: UpdateFilteredVideoStatusRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(req.exclude_manga);
+
+        // 漫画专用调用方显式传 false 时保留 false
+        let req: UpdateFilteredVideoStatusRequest =
+            serde_json::from_value(serde_json::json!({ "exclude_manga": false })).unwrap();
+        assert!(!req.exclude_manga);
+
+        let req: UpdateFilteredVideoStatusRequest =
+            serde_json::from_value(serde_json::json!({ "exclude_manga": true })).unwrap();
+        assert!(req.exclude_manga);
     }
 
     #[test]
@@ -1179,7 +1198,12 @@ mod tests {
             .await
             .unwrap();
         let json = serde_json::to_value(resp).unwrap();
-        assert_eq!(json["data"]["warning"], serde_json::Value::Null);
+        assert!(
+            json["data"]["warning"]
+                .as_str()
+                .is_some_and(|warning| warning.contains("跳过删除")),
+            "shared path must emit a skip warning, got: {json}"
+        );
         assert!(shared.exists(), "path referenced by another row must be kept");
 
         // 解除其它行引用后再清空重置才会删除文件

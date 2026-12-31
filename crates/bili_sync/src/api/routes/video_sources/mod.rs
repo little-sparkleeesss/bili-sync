@@ -220,10 +220,19 @@ pub async fn get_video_sources_default_path(
         "manga" => "manga_default_path",
         _ => return Err(InnerApiError::BadRequest("Invalid video source type".to_string()).into()),
     };
+    let absolute_only = params.absolute_only;
     let template = TEMPLATE.read();
-    Ok(ApiResponse::ok(
-        template.path_safe_render(template_name, &serde_json::to_value(params)?)?,
-    ))
+    let rendered = template.path_safe_render(template_name, &serde_json::to_value(params)?)?;
+    Ok(ApiResponse::ok(filter_default_path(rendered, absolute_only)))
+}
+
+/// 仅按绝对路径过滤默认路径: `absolute_only` 为 true 且渲染结果不是服务端平台的绝对路径时返回空串
+fn filter_default_path(rendered: String, absolute_only: bool) -> String {
+    if absolute_only && !std::path::Path::new(&rendered).is_absolute() {
+        String::new()
+    } else {
+        rendered
+    }
 }
 
 /// 更新视频来源
@@ -404,52 +413,44 @@ pub async fn evaluate_video_source(
     Path((source_type, id)): Path<(String, i32)>,
     Extension(db): Extension<DatabaseConnection>,
 ) -> Result<ApiResponse<bool>, ApiError> {
-    if source_type == "manga" {
-        // 漫画不按过滤规则跳过章节(对齐 upstream-downstream 行为), 直接成功返回且不修改任何行
-        return Ok(ApiResponse::ok(true));
-    }
-    // 找出对应 source 的规则与 video 筛选条件
+    // 找出对应 source 的规则与 video 筛选条件; 所有类型(含漫画)先校验来源存在
     let (rule, filter_condition) = match source_type.as_str() {
-        "collections" => (
-            collection::Entity::find_by_id(id)
-                .select_only()
-                .column(collection::Column::Rule)
-                .into_tuple::<Option<Rule>>()
+        "collections" => {
+            let model = collection::Entity::find_by_id(id)
                 .one(&db)
                 .await?
-                .and_then(|r| r),
-            video::Column::CollectionId.eq(id),
-        ),
-        "favorites" => (
-            favorite::Entity::find_by_id(id)
-                .select_only()
-                .column(favorite::Column::Rule)
-                .into_tuple::<Option<Rule>>()
+                .ok_or(InnerApiError::NotFound(id))?;
+            (model.rule, video::Column::CollectionId.eq(id))
+        }
+        "favorites" => {
+            let model = favorite::Entity::find_by_id(id)
                 .one(&db)
                 .await?
-                .and_then(|r| r),
-            video::Column::FavoriteId.eq(id),
-        ),
-        "submissions" => (
-            submission::Entity::find_by_id(id)
-                .select_only()
-                .column(submission::Column::Rule)
-                .into_tuple::<Option<Rule>>()
+                .ok_or(InnerApiError::NotFound(id))?;
+            (model.rule, video::Column::FavoriteId.eq(id))
+        }
+        "submissions" => {
+            let model = submission::Entity::find_by_id(id)
                 .one(&db)
                 .await?
-                .and_then(|r| r),
-            video::Column::SubmissionId.eq(id),
-        ),
-        "watch_later" => (
-            watch_later::Entity::find_by_id(id)
-                .select_only()
-                .column(watch_later::Column::Rule)
-                .into_tuple::<Option<Rule>>()
+                .ok_or(InnerApiError::NotFound(id))?;
+            (model.rule, video::Column::SubmissionId.eq(id))
+        }
+        "watch_later" => {
+            let model = watch_later::Entity::find_by_id(id)
                 .one(&db)
                 .await?
-                .and_then(|r| r),
-            video::Column::WatchLaterId.eq(id),
-        ),
+                .ok_or(InnerApiError::NotFound(id))?;
+            (model.rule, video::Column::WatchLaterId.eq(id))
+        }
+        "manga" => {
+            manga::Entity::find_by_id(id)
+                .one(&db)
+                .await?
+                .ok_or(InnerApiError::NotFound(id))?;
+            // 漫画不按过滤规则跳过章节(对齐 upstream-downstream 行为), 直接成功返回且不修改任何行
+            return Ok(ApiResponse::ok(true));
+        }
         _ => return Err(InnerApiError::BadRequest("Invalid video source type".to_string()).into()),
     };
     let videos: Vec<(video::Model, Vec<page::Model>)> = video::Entity::find()
@@ -506,28 +507,7 @@ pub async fn full_sync_video_source(
         let bili_snapshot = bili_client.snapshot()?;
         let manga_context = MangaContext::new(&bili_snapshot, &credential);
         let comic = fetch_comic_detail(&manga_source.comic_id.to_string(), &manga_context).await?;
-        let mut metadata_source = manga_source.clone();
-        crate::adapter::refresh_manga_metadata(&mut metadata_source, &comic, &db).await?;
-
-        let all_episode_ids = comic.all_episode_ids();
-        let existing_bvids: HashSet<String> = video::Entity::find()
-            .filter(video_source.filter_expr())
-            .select_only()
-            .column(video::Column::Bvid)
-            .into_tuple::<String>()
-            .all(&db)
-            .await?
-            .into_iter()
-            .collect();
-        let missing_bvids: HashSet<String> = all_episode_ids.difference(&existing_bvids).cloned().collect();
-        if !missing_bvids.is_empty() {
-            let missing_videos = comic_into_video_stream(comic.clone(), Some(missing_bvids))
-                .try_collect::<Vec<_>>()
-                .await
-                .context("failed to build missing manga episode stream")?;
-            crate::utils::model::create_videos(missing_videos, &video_source, &db).await?;
-        }
-        all_episode_ids
+        full_sync_manga_episodes(manga_source, &comic, &db).await?
     } else {
         let credential = &VersionedConfig::get().read().credential;
         let (_, video_streams) = video_source.refresh(&bili_client, credential, &db).await?;
@@ -585,8 +565,73 @@ pub async fn full_sync_video_source(
     }))
 }
 
+/// 计算漫画全量同步后的水位:
+/// - 已发布章节(非未来且 pubtime 非未知 epoch)的最大 pubtime 构成水位下界;
+/// - 存量水位在未来时钳回当前时间;
+/// - 首次扫描(水位为 1970)且无已发布章节时推进到当前时间, 避免 is_first_scan 长期为 true.
+fn manga_full_sync_latest_row_at(
+    stored_latest: chrono::DateTime<chrono::Utc>,
+    episodes: &[crate::bilibili::manga::MangaEpisode],
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    let published_max = episodes
+        .iter()
+        .filter(|episode| episode.pubtime <= now && episode.pubtime.timestamp() > 0)
+        .map(|episode| episode.pubtime)
+        .max();
+    match published_max {
+        Some(published_max) => stored_latest.min(now).max(published_max),
+        None if stored_latest > now => now,
+        None if stored_latest.timestamp() == 0 => now,
+        None => stored_latest,
+    }
+}
+
+/// 全量同步漫画源: 刷新元数据、补插缺失章节、立即填充分页并推进最新水位.
+/// 返回上游完整章节 ID 集合(含锁定章节), 供调用方做差集删除.
+async fn full_sync_manga_episodes(
+    manga_source: &manga::Model,
+    comic: &crate::bilibili::manga::MangaComic,
+    connection: &DatabaseConnection,
+) -> Result<HashSet<String>> {
+    let video_source = VideoSourceEnum::Manga(manga_source.clone());
+    let mut metadata_source = manga_source.clone();
+    crate::adapter::refresh_manga_metadata(&mut metadata_source, comic, connection).await?;
+
+    let all_episode_ids = comic.all_episode_ids();
+    let existing_bvids: HashSet<String> = video::Entity::find()
+        .filter(video_source.filter_expr())
+        .select_only()
+        .column(video::Column::Bvid)
+        .into_tuple::<String>()
+        .all(connection)
+        .await?
+        .into_iter()
+        .collect();
+    let missing_bvids: HashSet<String> = all_episode_ids.difference(&existing_bvids).cloned().collect();
+    if !missing_bvids.is_empty() {
+        let missing_videos = comic_into_video_stream(comic.clone(), Some(missing_bvids))
+            .try_collect::<Vec<_>>()
+            .await
+            .context("failed to build missing manga episode stream")?;
+        crate::utils::model::create_videos(missing_videos, &video_source, connection).await?;
+    }
+    // 补插/解锁后的章节立即填充分页(锁定章节与未来章节由填充器门禁跳过)
+    crate::workflow::fill_manga_videos(&video_source, comic, connection).await?;
+
+    let stored_latest = manga_source.latest_row_at.and_utc();
+    let desired = manga_full_sync_latest_row_at(stored_latest, &comic.episodes, chrono::Utc::now());
+    if desired != stored_latest {
+        video_source
+            .update_latest_row_at(desired.naive_utc())
+            .save(connection)
+            .await?;
+    }
+    Ok(all_episode_ids)
+}
+
 /// 全量同步删除本地文件: 漫画使用安全删除(容忍 NotFound 并保护共享路径),
-/// 普通视频删除目录并容忍 NotFound; 返回需要提示给用户的错误列表.
+/// 普通视频删除目录并容忍 NotFound; 返回需要提示给用户的错误/跳过列表.
 async fn remove_synced_local_paths(
     entries: Vec<(i32, String)>,
     is_manga: bool,
@@ -601,24 +646,31 @@ async fn remove_synced_local_paths(
             let connection = connection.clone();
             Some(async move {
                 if is_manga {
-                    crate::manga_download::remove_manga_cbz_if_exists(&path, Some(row_id), &connection).await?;
+                    match crate::manga_download::remove_manga_cbz_if_exists(&path, Some(row_id), &connection).await {
+                        Ok(crate::manga_download::RemovalOutcome::SkippedShared) => {
+                            return Some(format!("路径仍被其它视频记录引用，已跳过删除: {path}"));
+                        }
+                        Ok(
+                            crate::manga_download::RemovalOutcome::Removed
+                            | crate::manga_download::RemovalOutcome::Missing,
+                        ) => return None,
+                        Err(error) => return Some(format!("{:#}", error)),
+                    }
                 } else {
                     match tokio::fs::remove_dir_all(&path).await {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => {
-                            return Err(anyhow::Error::new(error).context(format!("failed to remove {path}")));
+                            let error = anyhow::Error::new(error).context(format!("failed to remove {path}"));
+                            return Some(format!("{:#}", error));
                         }
                     }
                 }
-                Result::<_, anyhow::Error>::Ok(())
+                None
             })
         })
         .collect::<FuturesUnordered<_>>();
-    tasks
-        .filter_map(|res| futures::future::ready(res.err().map(|e| format!("{:#}", e))))
-        .collect::<Vec<_>>()
-        .await
+    tasks.filter_map(futures::future::ready).collect::<Vec<_>>().await
 }
 
 /// 新增收藏夹订阅
@@ -778,8 +830,58 @@ pub async fn insert_manga(
 mod tests {
     use axum::response::IntoResponse;
     use bili_sync_entity::rule::{Condition, RuleTarget};
+    use chrono::TimeZone;
 
     use super::*;
+
+    fn sample_manga_episode(
+        ep_id: &str,
+        ord: f64,
+        pubtime: chrono::DateTime<chrono::Utc>,
+        is_locked: bool,
+    ) -> crate::bilibili::manga::MangaEpisode {
+        crate::bilibili::manga::MangaEpisode {
+            ep_id: ep_id.to_string(),
+            ord,
+            title: format!("标题{ep_id}"),
+            short_title: String::new(),
+            image_count: 3,
+            is_locked,
+            pubtime,
+            cover: String::new(),
+            extra: 0,
+            ep_type: 0,
+        }
+    }
+
+    fn sample_manga_comic(episodes: Vec<crate::bilibili::manga::MangaEpisode>) -> crate::bilibili::manga::MangaComic {
+        crate::bilibili::manga::MangaComic {
+            title: "测试漫画".to_string(),
+            author: "作者".to_string(),
+            intro: "简介".to_string(),
+            cover: String::new(),
+            is_finish: false,
+            episodes,
+        }
+    }
+
+    async fn insert_test_manga_source(db: &DatabaseConnection, latest_row_at: chrono::NaiveDateTime) -> manga::Model {
+        let source = manga::Entity::insert(manga::ActiveModel {
+            comic_id: Set(25980),
+            name: Set("测试漫画".to_string()),
+            path: Set(std::env::temp_dir().to_string_lossy().to_string()),
+            latest_row_at: Set(latest_row_at),
+            ..Default::default()
+        })
+        .exec(db)
+        .await
+        .unwrap();
+        manga::Entity::find_by_id(source.last_insert_id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+    }
 
     fn base_video_active_model() -> video::ActiveModel {
         video::ActiveModel {
@@ -801,6 +903,239 @@ mod tests {
             .await
             .unwrap();
         (dir, db)
+    }
+
+    #[test]
+    fn filter_default_path_respects_absolute_only() {
+        assert_eq!(filter_default_path("漫画/测试".to_string(), true), "");
+        assert_eq!(filter_default_path("漫画/测试".to_string(), false), "漫画/测试");
+        #[cfg(not(windows))]
+        {
+            let absolute = "/tmp/测试".to_string();
+            assert_eq!(filter_default_path(absolute.clone(), true), absolute);
+        }
+        #[cfg(windows)]
+        {
+            let absolute = r"D:\漫画\测试".to_string();
+            assert_eq!(filter_default_path(absolute.clone(), true), absolute);
+        }
+    }
+
+    #[tokio::test]
+    async fn evaluate_missing_sources_return_not_found() {
+        let (dir, db) = setup_db("evaluate-missing").await;
+        for source_type in ["manga", "collections", "favorites", "submissions", "watch_later"] {
+            let result = evaluate_video_source(Path((source_type.to_string(), 9999)), Extension(db.clone())).await;
+            let Err(err) = result else {
+                panic!("missing source {source_type} should return NotFound");
+            };
+            let resp = err.into_response();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::NOT_FOUND,
+                "source_type={source_type}"
+            );
+        }
+        let result = evaluate_video_source(Path(("invalid".to_string(), 1)), Extension(db.clone())).await;
+        let Err(err) = result else {
+            panic!("invalid source type should return BadRequest");
+        };
+        assert_eq!(err.into_response().status(), axum::http::StatusCode::BAD_REQUEST);
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn manga_full_sync_watermark_rules() {
+        let now = chrono::Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap();
+        let epoch = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap();
+        let old = now - chrono::Duration::days(10);
+        let future = now + chrono::Duration::hours(5);
+        let old_ep = sample_manga_episode("1", 1.0, old, false);
+        let future_ep = sample_manga_episode("2", 2.0, future, false);
+        let epoch_ep = sample_manga_episode("3", 3.0, epoch, false);
+
+        // 首次扫描(1970) 受已发布章节推进, 未来与未知时间章节不参与
+        assert_eq!(
+            manga_full_sync_latest_row_at(epoch, &[old_ep.clone(), future_ep.clone(), epoch_ep.clone()], now),
+            old
+        );
+        // 存量未来水位钳回当前时间
+        assert_eq!(
+            manga_full_sync_latest_row_at(future, &[old_ep.clone(), future_ep.clone()], now),
+            now
+        );
+        // 首次扫描且只有未来/未知章节时推进到 now, 避免 is_first_scan 长期为 true
+        assert_eq!(
+            manga_full_sync_latest_row_at(epoch, &[future_ep.clone(), epoch_ep], now),
+            now
+        );
+        // 正常旧水位且无已发布章节: 保持不变
+        assert_eq!(manga_full_sync_latest_row_at(old, &[future_ep], now), old);
+        // 已发布章节比存量水位新: 推进到最大已发布时间
+        let newer = now - chrono::Duration::hours(1);
+        assert_eq!(
+            manga_full_sync_latest_row_at(old, &[sample_manga_episode("4", 4.0, newer, false)], now),
+            newer
+        );
+    }
+
+    #[tokio::test]
+    async fn full_sync_manga_fills_new_chapters_and_advances_watermark() {
+        let (dir, db) = setup_db("manga-full-sync").await;
+        let epoch = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap();
+        let source = insert_test_manga_source(&db, epoch.naive_utc()).await;
+        let old_pub = chrono::Utc.with_ymd_and_hms(2025, 6, 1, 0, 0, 0).unwrap();
+        let future_pub = chrono::Utc::now() + chrono::Duration::days(2);
+        let comic = sample_manga_comic(vec![
+            sample_manga_episode("5001", 1.0, old_pub, false),
+            sample_manga_episode("5002", 2.0, old_pub, true),
+            sample_manga_episode("5003", 3.0, future_pub, false),
+        ]);
+
+        let all_bvids = full_sync_manga_episodes(&source, &comic, &db).await.unwrap();
+        assert_eq!(
+            all_bvids,
+            HashSet::from(["5001".to_string(), "5002".to_string(), "5003".to_string()])
+        );
+
+        let rows = video::Entity::find()
+            .filter(video::Column::MangaId.eq(source.id))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        let by_bvid = rows
+            .into_iter()
+            .map(|row| (row.bvid.clone(), row))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            by_bvid["5001"].single_page,
+            Some(false),
+            "unlocked published chapter must be filled"
+        );
+        assert!(by_bvid["5001"].should_download);
+        assert_eq!(by_bvid["5002"].single_page, None, "locked chapter stays unfilled");
+        assert!(!by_bvid["5002"].should_download);
+        assert_eq!(by_bvid["5003"].single_page, None, "future chapter stays unfilled");
+        let pages = page::Entity::find()
+            .filter(page::Column::VideoId.eq(by_bvid["5001"].id))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(pages.len(), 3);
+
+        let reloaded = manga::Entity::find_by_id(source.id).one(&db).await.unwrap().unwrap();
+        assert_ne!(reloaded.latest_row_at.and_utc(), epoch);
+        assert!(reloaded.latest_row_at.and_utc() <= chrono::Utc::now());
+        assert_eq!(reloaded.latest_row_at.and_utc(), old_pub);
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn full_sync_manga_clamps_future_watermark_and_advances_without_removals() {
+        let (dir, db) = setup_db("manga-full-sync-clamp").await;
+        let future_latest = chrono::Utc::now() + chrono::Duration::days(3);
+        let source = insert_test_manga_source(&db, future_latest.naive_utc()).await;
+        let old_pub = chrono::Utc.with_ymd_and_hms(2025, 6, 1, 0, 0, 0).unwrap();
+        let comic = sample_manga_comic(vec![sample_manga_episode("5101", 1.0, old_pub, false)]);
+        let before = chrono::Utc::now();
+        full_sync_manga_episodes(&source, &comic, &db).await.unwrap();
+        let after = chrono::Utc::now();
+        let reloaded = manga::Entity::find_by_id(source.id).one(&db).await.unwrap().unwrap();
+        let latest = reloaded.latest_row_at.and_utc();
+        assert!(latest <= after, "future watermark must be clamped, got {latest}");
+        assert!(latest >= before - chrono::Duration::seconds(1));
+
+        // 上游列表与 DB 完全一致(无待删除章节)时, 全量同步仍推进水位并填充补插章节
+        let (dir2, db2) = setup_db("manga-full-sync-early-return").await;
+        let epoch = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap();
+        let source2 = insert_test_manga_source(&db2, epoch.naive_utc()).await;
+        let initial = sample_manga_comic(vec![sample_manga_episode("5201", 1.0, old_pub, false)]);
+        full_sync_manga_episodes(&source2, &initial, &db2).await.unwrap();
+        let reloaded2 = manga::Entity::find_by_id(source2.id).one(&db2).await.unwrap().unwrap();
+        assert_eq!(reloaded2.latest_row_at.and_utc(), old_pub);
+        let row = video::Entity::find()
+            .filter(video::Column::MangaId.eq(source2.id))
+            .one(&db2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.single_page, Some(false));
+
+        let newer_pub = chrono::Utc.with_ymd_and_hms(2025, 7, 1, 0, 0, 0).unwrap();
+        let updated = sample_manga_comic(vec![
+            sample_manga_episode("5201", 1.0, old_pub, false),
+            sample_manga_episode("5202", 2.0, newer_pub, false),
+        ]);
+        full_sync_manga_episodes(&reloaded2, &updated, &db2).await.unwrap();
+        let reloaded3 = manga::Entity::find_by_id(source2.id).one(&db2).await.unwrap().unwrap();
+        assert_eq!(reloaded3.latest_row_at.and_utc(), newer_pub);
+
+        drop(db2);
+        let _ = tokio::fs::remove_dir_all(&dir2).await;
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn remove_synced_local_paths_warns_on_shared_path_and_removes_after_unlink() {
+        let (dir, db) = setup_db("delete-shared").await;
+        let manga_id = manga::Entity::insert(manga::ActiveModel {
+            comic_id: Set(25972),
+            name: Set("测试漫画".to_string()),
+            path: Set(dir.to_string_lossy().to_string()),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap()
+        .last_insert_id;
+        let shared = dir.join("shared.cbz");
+        tokio::fs::write(&shared, b"shared").await.unwrap();
+        let shared_str = shared.to_string_lossy().to_string();
+        let row_a = video::Entity::insert(video::ActiveModel {
+            bvid: Set("4001".to_string()),
+            manga_id: Set(Some(manga_id)),
+            path: Set(shared_str.clone()),
+            ..base_video_active_model()
+        })
+        .exec(&db)
+        .await
+        .unwrap()
+        .last_insert_id;
+        let row_b = video::Entity::insert(video::ActiveModel {
+            bvid: Set("4002".to_string()),
+            manga_id: Set(Some(manga_id)),
+            path: Set(shared_str.clone()),
+            ..base_video_active_model()
+        })
+        .exec(&db)
+        .await
+        .unwrap()
+        .last_insert_id;
+
+        let warnings = remove_synced_local_paths(vec![(row_a, shared_str.clone())], true, &db).await;
+        assert_eq!(warnings.len(), 1, "shared path must warn: {warnings:?}");
+        assert!(
+            warnings[0].contains(&shared_str),
+            "warning must include path: {warnings:?}"
+        );
+        assert!(shared.exists(), "shared path must be kept");
+
+        video::Entity::update_many()
+            .col_expr(video::Column::Path, Expr::value(String::new()))
+            .filter(video::Column::Id.eq(row_b))
+            .exec(&db)
+            .await
+            .unwrap();
+        let warnings = remove_synced_local_paths(vec![(row_a, shared_str.clone())], true, &db).await;
+        assert!(warnings.is_empty(), "unlinked path must not warn: {warnings:?}");
+        assert!(!shared.exists());
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[test]

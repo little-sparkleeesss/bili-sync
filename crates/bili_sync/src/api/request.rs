@@ -114,8 +114,13 @@ pub struct UpdateFilteredVideoStatusRequest {
     pub page_updates: Vec<StatusUpdate>,
     /// 调用方提交的是通用视频任务标签(非漫画标签)时置为 true, 后端据此跳过漫画章节/分页,
     /// 防止把通用标签的 index 4 写到漫画的章节下载/页面下载位上.
-    #[serde(default)]
+    /// 默认 true: 省略该字段的旧调用方按通用任务处理, 漫画专用调用方必须显式传 false.
+    #[serde(default = "default_exclude_manga")]
     pub exclude_manga: bool,
+}
+
+fn default_exclude_manga() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -186,6 +191,9 @@ pub struct UpdateVideoSourceRequest {
 #[derive(Serialize, Deserialize)]
 pub struct DefaultPathRequest {
     pub name: String,
+    /// 仅返回绝对路径: 渲染结果不是绝对路径时返回空字符串, 由服务端按运行平台判断
+    #[serde(default)]
+    pub absolute_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
