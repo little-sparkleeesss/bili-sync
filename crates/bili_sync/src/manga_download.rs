@@ -8,10 +8,11 @@
 //! ├── cover.jpg
 //! └── .nomedia
 //! ```
-//! 暂存目录为 `<系列目录>/.pages/<ep_id>`, 断点续传只看分页状态位下标 4 与有效缓存文件,
-//! 章节成功后在一个事务里更新所有 `page` 行与 `video` 行, 随后清理暂存目录
+//! 暂存目录为 `<系列目录>/.pages/<ep_id>`, 断点续传看分页状态位下标 4、有效缓存文件与
+//! `manifest.json` 中的 URL 指纹(去 query), 章节成功后在一个事务里更新所有 `page` 行与
+//! `video` 行, 随后清理暂存目录
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -22,7 +23,7 @@ use chrono::FixedOffset;
 use futures::StreamExt;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::prelude::*;
-use sea_orm::{QuerySelect, TransactionTrait};
+use sea_orm::{PaginatorTrait, QuerySelect, TransactionTrait};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
@@ -41,7 +42,7 @@ pub(crate) const CHAPTER_SUBTASK_OFFSET: usize = 4;
 const MAX_RETRY: u32 = 4;
 const STAGING_ROOT_NAME: &str = ".pages";
 const SPECIALS_DIR_NAME: &str = "Specials";
-const ENCRYPTED_BATCH_SIZE: usize = 64;
+const ENCRYPTED_BATCH_SIZE: usize = 16;
 
 /// 保护特典选号与 `video.path` 落库这一小段临界区, 保证并发特典不重号且重启后可复用同一编号
 static SPECIAL_ALLOC_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
@@ -129,6 +130,129 @@ pub async fn cleanup_staging_dir(series_dir: &Path, ep_id: &str) {
         debug!("清理漫画暂存目录失败: {} - {}", staging_dir.display(), error);
     }
     let _ = tokio::fs::remove_dir(&staging_root).await;
+}
+
+/// 删除漫画本地 CBZ（或目录）：文件不存在（NotFound）视为成功；
+/// 若数据库中仍有其它 video 行引用同一路径，则跳过物理删除（避免误删共享路径文件）。
+/// `exclude_video_id` 传当前正在操作的章节 ID（若行已被删除可传 None）。
+pub(crate) async fn remove_manga_cbz_if_exists(
+    path: &str,
+    exclude_video_id: Option<i32>,
+    connection: &DatabaseConnection,
+) -> anyhow::Result<()> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Ok(());
+    }
+    let mut query = video::Entity::find().filter(video::Column::Path.eq(path));
+    if let Some(exclude_video_id) = exclude_video_id {
+        query = query.filter(video::Column::Id.ne(exclude_video_id));
+    }
+    let ref_count = query.count(connection).await?;
+    if ref_count > 0 {
+        tracing::debug!("路径「{path}」仍被其它 {ref_count} 条视频记录引用, 跳过删除");
+        return Ok(());
+    }
+    let meta = match tokio::fs::metadata(path).await {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(anyhow::Error::new(error).context(format!("删除本地路径「{path}」失败"))),
+    };
+    let result = if meta.is_dir() {
+        tokio::fs::remove_dir_all(path).await
+    } else {
+        tokio::fs::remove_file(path).await
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(anyhow::Error::new(error).context(format!("删除本地路径「{path}」失败"))),
+    }
+}
+
+const STAGING_MANIFEST_NAME: &str = "manifest.json";
+
+type StagingManifest = BTreeMap<String, String>;
+
+/// 图片 URL 去掉 query(时效 token)后的指纹, 用于判断暂存页是否对应当前页清单.
+fn url_fingerprint(url: &str) -> &str {
+    url.split_once('?').map(|(head, _)| head).unwrap_or(url)
+}
+
+/// 暂存页复用判定: 分页已完成、本地文件有效且 manifest 指纹与当前 URL 一致.
+fn can_reuse_staged_page(
+    page_done: bool,
+    valid_file: bool,
+    manifest_fingerprint: Option<&str>,
+    current_url: &str,
+) -> bool {
+    page_done && valid_file && manifest_fingerprint == Some(url_fingerprint(current_url))
+}
+
+async fn read_staging_manifest(staging_dir: &Path) -> StagingManifest {
+    let path = staging_dir.join(STAGING_MANIFEST_NAME);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => match serde_json::from_slice::<StagingManifest>(&bytes) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                debug!("解析漫画暂存 manifest 失败, 按空处理: {} - {error}", path.display());
+                StagingManifest::new()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => StagingManifest::new(),
+        Err(error) => {
+            debug!("读取漫画暂存 manifest 失败, 按空处理: {} - {error}", path.display());
+            StagingManifest::new()
+        }
+    }
+}
+
+async fn write_staging_manifest(staging_dir: &Path, manifest: &StagingManifest) {
+    let path = staging_dir.join(STAGING_MANIFEST_NAME);
+    let temp = staging_dir.join(format!(".manifest.{}.tmp", uuid::Uuid::new_v4()));
+    let result = async {
+        let bytes = serde_json::to_vec(manifest)?;
+        tokio::fs::write(&temp, &bytes).await?;
+        replace_file(&temp, &path)?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        let _ = tokio::fs::remove_file(&temp).await;
+        warn!("写入漫画暂存 manifest 失败(不影响下载): {} - {error:#}", path.display());
+    }
+}
+
+/// 把已下载分页的当前 URL 指纹合并进内存 manifest; 返回是否有变化.
+fn merge_manifest_fingerprints(
+    manifest: &mut StagingManifest,
+    fetched: &[MangaPage],
+    downloaded: &HashMap<i32, PathBuf>,
+) -> bool {
+    let mut changed = false;
+    for &pid in downloaded.keys() {
+        let Some(page_info) = (pid >= 1).then(|| fetched.get((pid - 1) as usize)).flatten() else {
+            continue;
+        };
+        let key = pid.to_string();
+        let fingerprint = url_fingerprint(&page_info.url);
+        if manifest.get(&key).map(String::as_str) != Some(fingerprint) {
+            manifest.insert(key, fingerprint.to_string());
+            changed = true;
+        }
+    }
+    changed
+}
+
+async fn update_staging_manifest(
+    staging_dir: &Path,
+    manifest: &mut StagingManifest,
+    fetched: &[MangaPage],
+    downloaded: &HashMap<i32, PathBuf>,
+) {
+    if merge_manifest_fingerprints(manifest, fetched, downloaded) {
+        write_staging_manifest(staging_dir, manifest).await;
+    }
 }
 
 enum DownloadJob {
@@ -219,6 +343,7 @@ async fn download_manga_chapter_inner(
     let concurrency = cx.config.concurrent_limit.page.max(1);
     let media_client = cx.bili_client.media_client().clone();
     let staged_pages = scan_staged_pages(&staging_dir).await;
+    let mut staging_manifest = read_staging_manifest(&staging_dir).await;
     let page_map: HashMap<i32, &page::Model> = page_models.iter().map(|m| (m.pid, m)).collect();
     let mut downloaded: HashMap<i32, PathBuf> = HashMap::new();
     let mut pending: Vec<(i32, &MangaPage)> = Vec::new();
@@ -229,16 +354,24 @@ async fn download_manga_chapter_inner(
             .map(|m| <[u32; 5]>::from(PageStatus::from(m.download_status))[CHAPTER_SUBTASK_OFFSET] == STATUS_OK)
             .unwrap_or(false);
         // DB 状态为完成且缓存文件仍有效时直接复用, 否则重下该页
-        let cached = if page_done {
-            match model
+        let cached_file = if page_done {
+            let db_image = model
                 .and_then(|m| m.image.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-            {
-                Some(p) if p.is_absolute() && is_valid_image_file(&p).await => Some(p),
+                .filter(|p| p.is_absolute());
+            match db_image {
+                Some(p) if is_valid_image_file(&p).await => Some(p),
                 _ => staged_pages.get(&pid).cloned(),
             }
+        } else {
+            None
+        };
+        // 额外要求 manifest 中该页指纹与当前 URL(去 query)一致, 避免同章上游换图时复用旧页
+        let manifest_fp = staging_manifest.get(&pid.to_string()).map(String::as_str);
+        let cached = if can_reuse_staged_page(page_done, cached_file.is_some(), manifest_fp, &page_info.url) {
+            cached_file
         } else {
             None
         };
@@ -250,6 +383,7 @@ async fn download_manga_chapter_inner(
         }
     }
     persist_page_progress(&progress, &downloaded, &cbz_path, cx.connection, false).await?;
+    update_staging_manifest(&staging_dir, &mut staging_manifest, &fetched, &downloaded).await;
 
     let page_key: Option<Arc<str>> = page_key.map(Arc::from);
     let jobs = build_download_jobs(&pending, page_key.as_deref())?;
@@ -282,6 +416,9 @@ async fn download_manga_chapter_inner(
         if changed || risk_error.is_some() {
             persist_page_progress(&progress, &downloaded, &cbz_path, cx.connection, false).await?;
         }
+        if changed {
+            update_staging_manifest(&staging_dir, &mut staging_manifest, &fetched, &downloaded).await;
+        }
         if let Some(error) = risk_error {
             return Err(error);
         }
@@ -303,6 +440,7 @@ async fn download_manga_chapter_inner(
     }
 
     persist_page_progress(&progress, &downloaded, &cbz_path, cx.connection, false).await?;
+    update_staging_manifest(&staging_dir, &mut staging_manifest, &fetched, &downloaded).await;
 
     let is_webtoon = fetched
         .first()
@@ -340,7 +478,14 @@ async fn download_manga_chapter_inner(
     persist_page_progress(&progress, &downloaded, &cbz_path, cx.connection, true).await?;
 
     cleanup_staging_dir(&series_dir, &ep_id).await;
-    cleanup_previous_chapter(&previous_cbz_path, &series_dir, &cbz_path).await;
+    cleanup_previous_chapter(
+        &previous_cbz_path,
+        &series_dir,
+        &cbz_path,
+        video_model.id,
+        cx.connection,
+    )
+    .await;
 
     video_model.path = cbz_string;
     video_model.download_status = i64::from(VideoStatus::from([STATUS_OK; 5]));
@@ -1054,30 +1199,63 @@ fn write_cbz(path: &Path, entries: &[(String, PathBuf)]) -> Result<()> {
     result
 }
 
-async fn cleanup_previous_chapter(previous: &str, series_dir: &Path, keep_cbz: &Path) {
+async fn cleanup_previous_chapter(
+    previous: &str,
+    series_dir: &Path,
+    keep_cbz: &Path,
+    current_video_id: i32,
+    connection: &DatabaseConnection,
+) {
     if previous.trim().is_empty() {
         return;
     }
-    let previous = Path::new(previous);
-    if same_path_identity(previous, keep_cbz).await {
+    let previous_path = Path::new(previous);
+    if same_path_identity(previous_path, keep_cbz).await {
         return;
     }
-    let is_cbz = previous
+    let is_cbz = previous_path
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cbz"));
     if !is_cbz {
         return;
     }
-    let parent = previous.parent().unwrap_or_else(|| Path::new(""));
+    let parent = previous_path.parent().unwrap_or_else(|| Path::new(""));
     let specials_dir = series_dir.join(SPECIALS_DIR_NAME);
     if !same_path_identity(parent, series_dir).await && !same_path_identity(parent, &specials_dir).await {
         return;
     }
-    if let Err(error) = tokio::fs::remove_file(previous).await
+    // 仍有其它 video 行引用该路径时跳过物理删除, 避免误删共享路径文件; 查询失败时同样保守跳过
+    match video::Entity::find()
+        .filter(video::Column::Id.ne(current_video_id))
+        .filter(video::Column::Path.eq(previous))
+        .count(connection)
+        .await
+    {
+        Ok(0) => {}
+        Ok(count) => {
+            debug!(
+                "旧漫画 CBZ 仍被其它 {count} 条记录引用, 跳过删除: {}",
+                previous_path.display()
+            );
+            return;
+        }
+        Err(error) => {
+            debug!(
+                "检查旧漫画 CBZ 引用失败, 跳过删除: {} - {error}",
+                previous_path.display()
+            );
+            return;
+        }
+    }
+    if let Err(error) = tokio::fs::remove_file(previous_path).await
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        debug!("删除旧漫画 CBZ 失败(不影响结果): {} - {}", previous.display(), error);
+        debug!(
+            "删除旧漫画 CBZ 失败(不影响结果): {} - {}",
+            previous_path.display(),
+            error
+        );
     }
 }
 
@@ -1271,10 +1449,14 @@ mod tests {
         let pending: Vec<(i32, &MangaPage)> = (1..=70).map(|i| if i == 1 { (i, &plain) } else { (i, &enc) }).collect();
         assert!(build_download_jobs(&pending, None).is_err());
         let jobs = build_download_jobs(&pending, Some("key")).unwrap();
-        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs.len(), 6);
         match &jobs[2] {
+            DownloadJob::EncryptedBatch { items, .. } => assert_eq!(items.len(), ENCRYPTED_BATCH_SIZE),
+            _ => panic!("expected full encrypted batch"),
+        }
+        match &jobs[5] {
             DownloadJob::EncryptedBatch { items, .. } => assert_eq!(items.len(), 5),
-            _ => panic!("expected second encrypted batch"),
+            _ => panic!("expected last encrypted batch"),
         }
     }
 
@@ -1634,6 +1816,178 @@ mod tests {
             )
             .contains("<Year>")
         );
+
+        db.close().await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    async fn insert_video_with_path(db: &DatabaseConnection, manga_id: i32, bvid: &str, path: &str) -> i32 {
+        video::Entity::insert(video::ActiveModel {
+            id: sea_orm::ActiveValue::NotSet,
+            manga_id: Set(Some(manga_id)),
+            bvid: Set(bvid.to_string()),
+            name: Set(format!("测试 {bvid}")),
+            category: Set(2),
+            valid: Set(true),
+            should_download: Set(true),
+            path: Set(path.to_string()),
+            ..sample_model().into_active_model()
+        })
+        .exec(db)
+        .await
+        .unwrap()
+        .last_insert_id
+    }
+
+    #[tokio::test]
+    async fn remove_manga_cbz_if_exists_handles_missing_dir_and_shared_reference() {
+        let (dir, db) = setup_test_db("remove-cbz").await;
+        let manga = insert_test_manga(&db, &dir, 505).await;
+
+        // 空路径与不存在路径均视为成功
+        remove_manga_cbz_if_exists("   ", Some(1), &db).await.unwrap();
+        let missing = dir.join("missing.cbz");
+        remove_manga_cbz_if_exists(&missing.to_string_lossy(), None, &db)
+            .await
+            .unwrap();
+
+        // 存在文件 -> 删除
+        let file = dir.join("file.cbz");
+        tokio::fs::write(&file, b"x").await.unwrap();
+        remove_manga_cbz_if_exists(&file.to_string_lossy(), None, &db)
+            .await
+            .unwrap();
+        assert!(!file.exists());
+
+        // 存在目录 -> 递归删除
+        let subdir = dir.join("chapter-dir");
+        tokio::fs::create_dir_all(&subdir).await.unwrap();
+        tokio::fs::write(subdir.join("0001.jpg"), b"x").await.unwrap();
+        remove_manga_cbz_if_exists(&subdir.to_string_lossy(), None, &db)
+            .await
+            .unwrap();
+        assert!(!subdir.exists());
+
+        // 仍被其它 video 行引用时保留文件, 排除该行后才真正删除
+        let shared = dir.join("shared.cbz");
+        tokio::fs::write(&shared, b"shared").await.unwrap();
+        let shared_str = shared.to_string_lossy().to_string();
+        let owner_id = insert_video_with_path(&db, manga.id, "8101", &shared_str).await;
+        remove_manga_cbz_if_exists(&shared_str, None, &db).await.unwrap();
+        assert!(shared.exists(), "referenced path must be kept");
+        remove_manga_cbz_if_exists(&shared_str, Some(owner_id + 1), &db)
+            .await
+            .unwrap();
+        assert!(shared.exists(), "other rows still reference the path");
+        remove_manga_cbz_if_exists(&shared_str, Some(owner_id), &db)
+            .await
+            .unwrap();
+        assert!(!shared.exists(), "last reference released, file should be removed");
+
+        db.close().await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn staging_manifest_fingerprint_and_reuse_predicate() {
+        // query(时效 token)变化不影响指纹, 路径变化会改变指纹
+        let with_query = "https://cdn.example.com/path/0001.jpg?token=abc&x=1";
+        let other_query = "https://cdn.example.com/path/0001.jpg?token=zzz";
+        let other_path = "https://cdn.example.com/path/0002.jpg?token=abc";
+        assert_eq!(url_fingerprint(with_query), "https://cdn.example.com/path/0001.jpg");
+        assert_eq!(url_fingerprint(with_query), url_fingerprint(other_query));
+        assert_ne!(url_fingerprint(with_query), url_fingerprint(other_path));
+        assert_eq!(
+            url_fingerprint("https://example.com/a.jpg"),
+            "https://example.com/a.jpg"
+        );
+
+        // 复用判定: 需已完成、文件有效且 manifest 指纹匹配
+        let fp = url_fingerprint(with_query);
+        assert!(can_reuse_staged_page(true, true, Some(fp), with_query));
+        assert!(can_reuse_staged_page(true, true, Some(fp), other_query));
+        assert!(!can_reuse_staged_page(false, true, Some(fp), with_query));
+        assert!(!can_reuse_staged_page(true, false, Some(fp), with_query));
+        assert!(!can_reuse_staged_page(true, true, None, with_query));
+        assert!(!can_reuse_staged_page(true, true, Some(fp), other_path));
+
+        // manifest 读写 roundtrip 与损坏降级
+        let dir = std::env::temp_dir().join(format!("bili-sync-manifest-{}", uuid::Uuid::new_v4().simple()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        assert!(read_staging_manifest(&dir).await.is_empty());
+        let mut manifest = StagingManifest::new();
+        manifest.insert("1".into(), url_fingerprint(with_query).into());
+        write_staging_manifest(&dir, &manifest).await;
+        assert_eq!(read_staging_manifest(&dir).await, manifest);
+        tokio::fs::write(dir.join(STAGING_MANIFEST_NAME), b"not-json")
+            .await
+            .unwrap();
+        assert!(read_staging_manifest(&dir).await.is_empty());
+
+        // merge: 保留已命中页原指纹, 补入新页, 重复合并无变化
+        let mut merged = StagingManifest::new();
+        merged.insert("1".into(), "https://cdn.example.com/path/0001.jpg".into());
+        let fetched = vec![
+            MangaPage {
+                url: with_query.into(),
+                width: None,
+                height: None,
+                encrypted: false,
+            },
+            MangaPage {
+                url: other_path.into(),
+                width: None,
+                height: None,
+                encrypted: false,
+            },
+        ];
+        let mut downloaded = HashMap::new();
+        downloaded.insert(1, PathBuf::from("a.jpg"));
+        downloaded.insert(2, PathBuf::from("b.jpg"));
+        assert!(merge_manifest_fingerprints(&mut merged, &fetched, &downloaded));
+        assert_eq!(
+            merged.get("1").map(String::as_str),
+            Some("https://cdn.example.com/path/0001.jpg")
+        );
+        assert_eq!(
+            merged.get("2").map(String::as_str),
+            Some("https://cdn.example.com/path/0002.jpg")
+        );
+        assert!(!merge_manifest_fingerprints(&mut merged, &fetched, &downloaded));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_previous_chapter_respects_shared_reference() {
+        let (dir, db) = setup_test_db("cleanup-prev").await;
+        let manga = insert_test_manga(&db, &dir, 606).await;
+        let old_cbz = dir.join("测试作品 - 0001 旧话.cbz");
+        let keep_cbz = dir.join("测试作品 - 0002 新话.cbz");
+        tokio::fs::write(&old_cbz, b"old").await.unwrap();
+        tokio::fs::write(&keep_cbz, b"new").await.unwrap();
+        let old_str = old_cbz.to_string_lossy().to_string();
+        let current_id = insert_video_with_path(&db, manga.id, "8201", &old_str).await;
+        let other_id = insert_video_with_path(&db, manga.id, "8202", &old_str).await;
+
+        // 另一行仍引用旧 CBZ 时保留
+        cleanup_previous_chapter(&old_str, &dir, &keep_cbz, current_id, &db).await;
+        assert!(old_cbz.exists());
+
+        // 其它行改指向别处后允许删除
+        video::ActiveModel {
+            id: Unchanged(other_id),
+            path: Set(String::new()),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
+        cleanup_previous_chapter(&old_str, &dir, &keep_cbz, current_id, &db).await;
+        assert!(!old_cbz.exists());
+
+        // NotFound 不报错
+        cleanup_previous_chapter(&old_str, &dir, &keep_cbz, current_id, &db).await;
 
         db.close().await.unwrap();
         let _ = tokio::fs::remove_dir_all(&dir).await;

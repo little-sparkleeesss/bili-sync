@@ -551,21 +551,19 @@ pub async fn full_sync_video_source(
         }));
     }
     let remove_count = videos_to_remove.len();
-    let mut video_ids = Vec::with_capacity(remove_count);
     let mut video_paths = Vec::with_capacity(remove_count);
     let mut video_bvids = Vec::with_capacity(remove_count);
     for (id, path, bvid) in videos_to_remove {
-        video_ids.push(id);
-        video_paths.push(path);
+        video_paths.push((id, path));
         video_bvids.push(bvid);
     }
     let txn = db.begin().await?;
     page::Entity::delete_many()
-        .filter(page::Column::VideoId.is_in(video_ids.iter().copied()))
+        .filter(page::Column::VideoId.is_in(video_paths.iter().map(|(id, _)| *id)))
         .exec(&txn)
         .await?;
     video::Entity::delete_many()
-        .filter(video::Column::Id.is_in(video_ids))
+        .filter(video::Column::Id.is_in(video_paths.iter().map(|(id, _)| *id)))
         .exec(&txn)
         .await?;
     txn.commit().await?;
@@ -577,42 +575,7 @@ pub async fn full_sync_video_source(
     }
     let is_manga = manga_series_dir.is_some();
     let warnings = if request.delete_local {
-        let tasks = video_paths
-            .into_iter()
-            .filter_map(|path| {
-                if path.is_empty() {
-                    None
-                } else {
-                    Some(async move {
-                        if is_manga {
-                            let meta = tokio::fs::metadata(&path)
-                                .await
-                                .with_context(|| format!("failed to inspect {path}"))?;
-                            if meta.is_dir() {
-                                tokio::fs::remove_dir_all(&path)
-                                    .await
-                                    .with_context(|| format!("failed to remove {path}"))?;
-                            } else {
-                                tokio::fs::remove_file(&path)
-                                    .await
-                                    .with_context(|| format!("failed to remove {path}"))?;
-                            }
-                        } else {
-                            tokio::fs::remove_dir_all(&path)
-                                .await
-                                .with_context(|| format!("failed to remove {path}"))?;
-                        }
-                        Result::<_, anyhow::Error>::Ok(())
-                    })
-                }
-            })
-            .collect::<FuturesUnordered<_>>();
-        Some(
-            tasks
-                .filter_map(|res| futures::future::ready(res.err().map(|e| format!("{:#}", e))))
-                .collect::<Vec<_>>()
-                .await,
-        )
+        Some(remove_synced_local_paths(video_paths, is_manga, &db).await)
     } else {
         None
     };
@@ -620,6 +583,42 @@ pub async fn full_sync_video_source(
         removed_count: remove_count,
         warnings,
     }))
+}
+
+/// 全量同步删除本地文件: 漫画使用安全删除(容忍 NotFound 并保护共享路径),
+/// 普通视频删除目录并容忍 NotFound; 返回需要提示给用户的错误列表.
+async fn remove_synced_local_paths(
+    entries: Vec<(i32, String)>,
+    is_manga: bool,
+    connection: &DatabaseConnection,
+) -> Vec<String> {
+    let tasks = entries
+        .into_iter()
+        .filter_map(|(row_id, path)| {
+            if path.trim().is_empty() {
+                return None;
+            }
+            let connection = connection.clone();
+            Some(async move {
+                if is_manga {
+                    crate::manga_download::remove_manga_cbz_if_exists(&path, Some(row_id), &connection).await?;
+                } else {
+                    match tokio::fs::remove_dir_all(&path).await {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(anyhow::Error::new(error).context(format!("failed to remove {path}")));
+                        }
+                    }
+                }
+                Result::<_, anyhow::Error>::Ok(())
+            })
+        })
+        .collect::<FuturesUnordered<_>>();
+    tasks
+        .filter_map(|res| futures::future::ready(res.err().map(|e| format!("{:#}", e))))
+        .collect::<Vec<_>>()
+        .await
 }
 
 /// 新增收藏夹订阅
@@ -1022,6 +1021,44 @@ mod tests {
         );
         assert!(!staging.exists(), "staging dir should be cleaned up");
         assert!(cbz_file.exists(), "local cbz should be kept on remove");
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn remove_synced_local_paths_tolerates_missing_and_removes_existing() {
+        let (dir, db) = setup_db("delete-local").await;
+
+        // 不存在的路径不产生 warning
+        let missing_dir = dir.join("missing-dir");
+        let missing_cbz = dir.join("missing.cbz");
+        let warnings = remove_synced_local_paths(
+            vec![
+                (1, missing_dir.to_string_lossy().to_string()),
+                (2, missing_cbz.to_string_lossy().to_string()),
+                (3, "   ".to_string()),
+            ],
+            false,
+            &db,
+        )
+        .await;
+        assert!(warnings.is_empty(), "missing paths must not warn: {warnings:?}");
+        let warnings = remove_synced_local_paths(vec![(4, missing_cbz.to_string_lossy().to_string())], true, &db).await;
+        assert!(warnings.is_empty(), "missing manga cbz must not warn: {warnings:?}");
+
+        // 普通视频目录被递归删除, 漫画 CBZ 文件被删除
+        let video_dir = dir.join("video");
+        tokio::fs::create_dir_all(&video_dir).await.unwrap();
+        tokio::fs::write(video_dir.join("page.mp4"), b"x").await.unwrap();
+        let cbz = dir.join("chapter.cbz");
+        tokio::fs::write(&cbz, b"cbz").await.unwrap();
+        let warnings = remove_synced_local_paths(vec![(5, video_dir.to_string_lossy().to_string())], false, &db).await;
+        assert!(warnings.is_empty());
+        assert!(!video_dir.exists());
+        let warnings = remove_synced_local_paths(vec![(6, cbz.to_string_lossy().to_string())], true, &db).await;
+        assert!(warnings.is_empty());
+        assert!(!cbz.exists());
 
         drop(db);
         let _ = tokio::fs::remove_dir_all(&dir).await;

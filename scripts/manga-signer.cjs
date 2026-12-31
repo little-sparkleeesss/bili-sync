@@ -8,7 +8,7 @@
  *   node manga-signer.cjs chapter-pages '{"ep_id":934687}'
  *   node manga-signer.cjs fetch-images '{"images":[{"url":"...","key":"...","out":"..."}],"concurrency":2}'
  *
- * Every response line on stdout is compact JSON with `api_calls` (actual HTTP requests issued).
+ * Every response line on stdout is compact JSON with `api_calls` (Twirp API requests issued).
  * All logs go to stderr and never contain cookie, proxy password or full URL query strings.
  */
 
@@ -20,12 +20,18 @@ const path = require("path");
 const http = require("http");
 const https = require("https");
 const tls = require("tls");
+const net = require("net");
 const crypto = require("crypto");
 const readline = require("readline");
 const vm = require("vm");
 
-const MANGA_ORIGIN = "https://manga.bilibili.com";
-const DETAIL_URL = MANGA_ORIGIN + "/detail/mc25969";
+const DEFAULT_MANGA_ORIGIN = "https://manga.bilibili.com";
+
+/** Origin override for offline tests; defaults to the real manga site. */
+function mangaOrigin() {
+  const override = String(process.env.MANGA_ORIGIN || "").trim();
+  return override || DEFAULT_MANGA_ORIGIN;
+}
 const CANONICAL_QUERY = "device=pc&platform=web&nov=27&eot=812";
 const URL_SUFFIX = "?device=pc&platform=web&ultra_sign={sign}&nov=27&a=810";
 const UA =
@@ -48,14 +54,17 @@ const SESSION = {
   noProxy: process.env.MANGA_NO_PROXY || process.env.NO_PROXY || process.env.no_proxy || "",
 };
 
-/** Actual HTTP requests issued; reset to 0 at the start of each command. */
+/** Twirp API requests issued; reset to 0 at the start of each command. */
+let TWIRP_REQUEST_COUNT = 0;
+/** Total HTTP requests issued (redirects/CDN included); internal diagnostics only. */
 let REQUEST_COUNT = 0;
 
 function getApiCalls() {
-  return REQUEST_COUNT;
+  return TWIRP_REQUEST_COUNT;
 }
 
 function resetApiCalls() {
+  TWIRP_REQUEST_COUNT = 0;
   REQUEST_COUNT = 0;
 }
 
@@ -101,6 +110,7 @@ function shortUrl(url) {
 function normalizeUrl(url) {
   const text = String(url || "");
   if (/^http:\/\//i.test(text)) return "https://" + text.slice(7);
+  if (text.startsWith("//")) return "https:" + text;
   return text;
 }
 
@@ -134,6 +144,11 @@ function redactProxyUrl(raw) {
       .replace(/:\/\/[^/@\s]*@/g, "://")
       .replace(/^[^/@\s]+@/, "");
   }
+}
+
+function isIpLiteral(host) {
+  const text = String(host || "").replace(/^\[|\]$/g, "");
+  return net.isIP(text) !== 0;
 }
 
 function safeName(name, fallback) {
@@ -273,8 +288,14 @@ function proxyAgent() {
       path: targetHost + ":" + (opts.port || 443),
       headers: headers,
     };
-    if (proxyIsHttps) connectOptions.servername = proxy.hostname;
-    creq = proxyModule.request(connectOptions);
+    if (proxyIsHttps && !isIpLiteral(proxy.hostname)) connectOptions.servername = proxy.hostname;
+    try {
+      creq = proxyModule.request(connectOptions);
+    } catch (e) {
+      cleanupSockets();
+      finish(e);
+      return;
+    }
     creq.on("error", onConnectError);
     creq.on("connect", (res, socket) => {
       if (done) {
@@ -287,9 +308,16 @@ function proxyAgent() {
         finish(new Error("Proxy CONNECT failed with HTTP " + res.statusCode));
         return;
       }
-      tlsSocket = tls.connect({ socket: socket, servername: opts.host });
-      tlsSocket.once("secureConnect", onSecureConnect);
-      tlsSocket.once("error", onTlsError);
+      try {
+        const tlsOpts = { socket: socket };
+        if (opts.host && !isIpLiteral(opts.host)) tlsOpts.servername = opts.host;
+        tlsSocket = tls.connect(tlsOpts);
+        tlsSocket.once("secureConnect", onSecureConnect);
+        tlsSocket.once("error", onTlsError);
+      } catch (e) {
+        cleanupSockets();
+        finish(e);
+      }
     });
     creq.end();
   };
@@ -299,6 +327,10 @@ function proxyAgent() {
 }
 
 const REQUEST_TIMEOUT_MS = 60000;
+const REQUEST_TOTAL_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.MANGA_REQUEST_TOTAL_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 60000;
+})();
 const MAX_REDIRECTS = 5;
 
 function requestOnce(target, options, body) {
@@ -306,10 +338,13 @@ function requestOnce(target, options, body) {
     const opts = {
       method: (options && options.method) || "GET",
       headers: Object.assign(
-        { "User-Agent": UA, Referer: MANGA_ORIGIN + "/" },
+        { "User-Agent": UA, Referer: mangaOrigin() + "/" },
         (options && options.headers) || {}
       ),
     };
+    const overrideTotal = Number(options && options.totalTimeoutMs);
+    const totalTimeoutMs =
+      Number.isFinite(overrideTotal) && overrideTotal > 0 ? overrideTotal : REQUEST_TOTAL_TIMEOUT_MS;
     let hostname = "";
     try {
       hostname = new URL(target).hostname;
@@ -327,9 +362,14 @@ function requestOnce(target, options, body) {
       }
     }
     let settled = false;
+    let totalTimer = null;
     const end = (fn, value) => {
       if (settled) return;
       settled = true;
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
       fn(value);
     };
     let req;
@@ -354,12 +394,26 @@ function requestOnce(target, options, body) {
       end(reject, e);
       return;
     }
+    totalTimer = setTimeout(() => {
+      if (!settled) {
+        req.destroy(new Error("Request timed out (" + Math.round(totalTimeoutMs / 1000) + "s total)"));
+      }
+    }, totalTimeoutMs);
     req.setTimeout(REQUEST_TIMEOUT_MS, () => {
       req.destroy(new Error("Request timed out (" + Math.round(REQUEST_TIMEOUT_MS / 1000) + "s)"));
     });
     req.on("error", (e) => end(reject, e));
-    if (body) req.write(body);
-    req.end();
+    try {
+      if (body) req.write(body);
+      req.end();
+    } catch (e) {
+      end(reject, e);
+      try {
+        req.destroy();
+      } catch (_) {
+        /* ignore */
+      }
+    }
   });
 }
 
@@ -690,6 +744,8 @@ function contextBootstrap() {
   const __Math = Math;
   const __Date = Date;
   const __Number = Number;
+  const __hasOwn = __Object.prototype.hasOwnProperty;
+  const __isInteger = __Number.isInteger;
   const __noop = function () {};
 
   // ---- UTF-8 编解码 ----
@@ -1470,6 +1526,19 @@ function contextBootstrap() {
     if (!entry) return { state: 2, error: new __Error("未知异步任务") };
     return entry;
   };
+  // Host-only release hook; returned to the host bridge and never attached to globalThis.
+  return {
+    releasePromise: function (id) {
+      if (!__isInteger(id) || !__hasOwn.call(tracked, id)) return false;
+      const entry = tracked[id];
+      if (entry) {
+        entry.value = undefined;
+        entry.error = undefined;
+      }
+      delete tracked[id];
+      return true;
+    },
+  };
 }
 
 // ---------------------------------------------------------------- Sandbox & WebCrypto bridge
@@ -1477,6 +1546,10 @@ function contextBootstrap() {
 // CryptoKey handles stay in the host process; sandbox only holds opaque numeric IDs.
 const SANDBOX_CRYPTO_KEYS = new Map();
 let SANDBOX_CRYPTO_KEY_SEQ = 1;
+
+function getSandboxCryptoKeyCountForTest() {
+  return SANDBOX_CRYPTO_KEYS.size;
+}
 
 function createSandboxCryptoBridge() {
   const toB64 = (b) => Buffer.from(b).toString("base64");
@@ -1655,7 +1728,7 @@ function createContext(wasmBytes) {
   const ctx = vm.createContext(Object.create(null));
   ctx.__wasmBase64 = wasmBytes ? Buffer.from(wasmBytes).toString("base64") : "";
   ctx.__ua = UA;
-  vm.runInContext("(" + contextBootstrap.toString() + ")()", ctx, {
+  const bootstrapBridge = vm.runInContext("(" + contextBootstrap.toString() + ")()", ctx, {
     filename: "manga-sandbox-bootstrap.js",
   });
   installSandboxCrypto(ctx);
@@ -1664,6 +1737,7 @@ function createContext(wasmBytes) {
     ctx,
     trackPromise: ctx.__trackPromise,
     pollPromise: ctx.__pollPromise,
+    releasePromise: bootstrapBridge && bootstrapBridge.releasePromise,
     pumpTimers: ctx.__pumpTimers,
     hasPendingTimers: ctx.__hasPendingTimers,
     nextTimerDelay: ctx.__nextTimerDelay,
@@ -1686,34 +1760,44 @@ const AWAIT_CONTEXT_TIMEOUT_MS = 60000;
 async function awaitContext(bridge, promise, timeoutMs) {
   const budgetMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : AWAIT_CONTEXT_TIMEOUT_MS;
   const id = Reflect.apply(bridge.trackPromise, undefined, [promise]);
-  const deadline = Date.now() + budgetMs;
-  let idlePolls = 0;
-  for (;;) {
-    const entry = Reflect.apply(bridge.pollPromise, undefined, [id]);
-    const state = entry && entry.state;
-    if (state === 1) return entry.value;
-    if (state === 2) throw entry.error;
-    const now = Date.now();
-    if (now >= deadline) {
-      throw new Error("等待站点脚本异步任务超时(" + Math.round(budgetMs / 1000) + "s)");
-    }
-    let nextDelay = 5;
-    if (Reflect.apply(bridge.hasPendingTimers, undefined, [])) {
-      Reflect.apply(bridge.pumpTimers, undefined, []);
-      if (typeof bridge.nextTimerDelay === "function") {
-        const diff = Reflect.apply(bridge.nextTimerDelay, undefined, []);
-        if (diff >= 0 && Number.isFinite(diff)) nextDelay = Math.max(0, diff);
-      } else {
-        nextDelay = 5;
+  try {
+    const deadline = Date.now() + budgetMs;
+    let idlePolls = 0;
+    for (;;) {
+      const entry = Reflect.apply(bridge.pollPromise, undefined, [id]);
+      const state = entry && entry.state;
+      if (state === 1) return entry.value;
+      if (state === 2) throw entry.error;
+      const now = Date.now();
+      if (now >= deadline) {
+        throw new Error("等待站点脚本异步任务超时(" + Math.round(budgetMs / 1000) + "s)");
       }
-      idlePolls = 0;
-    } else {
-      idlePolls++;
-      nextDelay = idlePolls > 5 ? 10 : 1;
+      let nextDelay = 5;
+      if (Reflect.apply(bridge.hasPendingTimers, undefined, [])) {
+        Reflect.apply(bridge.pumpTimers, undefined, []);
+        if (typeof bridge.nextTimerDelay === "function") {
+          const diff = Reflect.apply(bridge.nextTimerDelay, undefined, []);
+          if (diff >= 0 && Number.isFinite(diff)) nextDelay = Math.max(0, diff);
+        } else {
+          nextDelay = 5;
+        }
+        idlePolls = 0;
+      } else {
+        idlePolls++;
+        nextDelay = idlePolls > 5 ? 10 : 1;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) continue;
+      await hostSleep(Math.min(nextDelay, remaining));
     }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) continue;
-    await hostSleep(Math.min(nextDelay, remaining));
+  } finally {
+    if (typeof bridge.releasePromise === "function") {
+      try {
+        Reflect.apply(bridge.releasePromise, undefined, [id]);
+      } catch (_) {
+        /* ignore release failure */
+      }
+    }
   }
 }
 
@@ -1919,7 +2003,7 @@ async function probeSnWithCookie(snCandidates, baseMeta) {
 }
 
 async function bootstrapUnlocked(force, baseMeta) {
-  const html = await fetchText(DETAIL_URL);
+  const html = await fetchText(mangaOrigin() + "/detail/mc25969");
   const scripts = parseScriptAssets(html);
   if (!scripts.biliUrl || !scripts.detailUrl) {
     throw new Error("Detail page did not contain bili.js / detail.js (site layout changed?)");
@@ -2008,9 +2092,20 @@ function bootstrap(force) {
 
 // ---------------------------------------------------------------- Runtime
 
+/** Keep sandbox-visible session values in sync with the current SESSION.cookie. */
+function syncRuntimeSession(rt) {
+  if (!rt || !rt.ctx) return;
+  const cookie = cookieHeader();
+  rt.ctx.document.cookie = cookie;
+  setContextJson(rt.ctx, "MC", parseCookies(cookie));
+}
+
 async function runtime(meta) {
   const stamp = meta.version + "|" + meta.sn + "|" + meta.updatedAt;
-  if (RUNTIME_CACHE && RUNTIME_CACHE.stamp === stamp) return RUNTIME_CACHE;
+  if (RUNTIME_CACHE && RUNTIME_CACHE.stamp === stamp) {
+    syncRuntimeSession(RUNTIME_CACHE);
+    return RUNTIME_CACHE;
+  }
   const wasmBytes = fs.readFileSync(cacheFile(meta.wasmFile));
   const bridge = createContext(wasmBytes);
   const ctx = bridge.ctx;
@@ -2032,26 +2127,29 @@ async function runtime(meta) {
   if (!client || typeof client.m2 !== "function") {
     throw new Error("M2 SDK init failed: installSDK did not return m2");
   }
-  const cookie = cookieHeader();
-  ctx.document.cookie = cookie;
-  setContextJson(ctx, "MC", parseCookies(cookie));
   ctx.z7_l9bt98 = JSON.stringify({ csClear: true, csTable: true, detail: {} });
-  RUNTIME_CACHE = { stamp, meta, ctx, bridge, spNK, client };
+  const rt = { stamp, meta, ctx, bridge, spNK, client };
+  syncRuntimeSession(rt);
+  RUNTIME_CACHE = rt;
   IMAGE_DECRYPTOR_PROMISE = null;
-  return RUNTIME_CACHE;
+  return rt;
 }
 
 async function ensureRuntime() {
   const meta = await bootstrap(false);
   try {
-    return { meta, rt: await runtime(meta) };
+    const rt = await runtime(meta);
+    syncRuntimeSession(rt);
+    return { meta, rt };
   } catch (e) {
     log("Runtime load from cache failed, rebuilding cache: " + (e && e.message ? e.message : String(e)));
     RUNTIME_CACHE = null;
     IMAGE_DECRYPTOR_PROMISE = null;
     try {
       const fresh = await bootstrap(true);
-      return { meta: fresh, rt: await runtime(fresh) };
+      const rt = await runtime(fresh);
+      syncRuntimeSession(rt);
+      return { meta: fresh, rt };
     } catch (refreshError) {
       markRefreshFailed();
       throw refreshError;
@@ -2091,16 +2189,18 @@ async function sendTwirp(method, payload, seedId, sn, rt, options) {
   const body = JSON.stringify(bodyObj);
   const sign = await awaitContext(rt.bridge, rt.spNK.I(CANONICAL_QUERY, body));
   const urlPath = "/twirp/comic.v1.Comic/" + method + URL_SUFFIX.replace("{sign}", encodeURIComponent(sign));
+  const origin = mangaOrigin();
   let res;
   try {
+    TWIRP_REQUEST_COUNT++;
     res = await request(
-      MANGA_ORIGIN + urlPath,
+      origin + urlPath,
       {
         method: "POST",
         headers: {
           "Content-Type": "application/json;charset=UTF-8",
-          Referer: MANGA_ORIGIN + "/",
-          Origin: MANGA_ORIGIN,
+          Referer: origin + "/",
+          Origin: origin,
           "Content-Length": Buffer.byteLength(body),
           "x-bili-data-sn": sn,
           Cookie: cookieHeader(),
@@ -2319,6 +2419,20 @@ function serializedDecrypt(rt, task) {
   return run;
 }
 
+/**
+ * Reset the sandbox spNK image-key LRU first, then clear the host CryptoKey map.
+ * Clearing the host map while the sandbox still holds old key wrappers breaks later decrypts.
+ */
+async function clearSandboxCryptoKeys(rt) {
+  if (!rt) return;
+  await serializedDecrypt(rt, async () => {
+    if (rt.spNK && typeof rt.spNK.clearImageKeys === "function") {
+      await rt.spNK.clearImageKeys();
+    }
+    SANDBOX_CRYPTO_KEYS.clear();
+  });
+}
+
 /** Validate a site SDK image-decrypt result ({code, bcode, data}) and return plaintext Buffer. */
 function parseDecryptResultBytes(out) {
   if (!out || typeof out !== "object") throw new Error("Image decrypt failed: no result from site SDK");
@@ -2400,6 +2514,14 @@ async function fetchImages(params) {
     }
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
+  if (runtimePromise) {
+    try {
+      const rt = await runtimePromise;
+      await clearSandboxCryptoKeys(rt);
+    } catch (e) {
+      log("Crypto key cleanup failed: " + sanitizeErrorMessage(e && e.message ? e.message : String(e)));
+    }
+  }
   return { results: results };
 }
 
@@ -2624,6 +2746,13 @@ module.exports = {
   bootstrap,
   runtime,
   ensureRuntime,
+  syncRuntimeSession,
+  clearSandboxCryptoKeys,
+  getSandboxCryptoKeyCountForTest,
+  sendTwirp,
+  getApiCalls,
+  resetApiCalls,
+  requestOnce,
   SESSION,
   COMMANDS,
   META_VERSION,

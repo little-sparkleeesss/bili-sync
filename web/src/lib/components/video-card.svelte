@@ -152,6 +152,7 @@
 	// 根据模式确定显示的标题和副标题
 	$: displayTitle = customTitle || video.name;
 	$: displaySubtitle = customSubtitle || video.upper_name;
+	$: isManga = video.manga_id != null;
 	$: cardClasses =
 		mode === 'default'
 			? 'group flex h-full min-w-0 flex-col transition-all hover:shadow-lg hover:shadow-primary/5 border-border/50'
@@ -296,12 +297,12 @@
 <AlertDialog.Root bind:open={resetDialogOpen}>
 	<AlertDialog.Content>
 		<AlertDialog.Header>
-			<AlertDialog.Title>重置视频</AlertDialog.Title>
+			<AlertDialog.Title>{isManga ? '重置章节' : '重置视频'}</AlertDialog.Title>
 			<AlertDialog.Description>
-				确定要重置视频 <strong>"{displayTitle}"</strong> 的下载状态吗？
+				确定要重置{isManga ? '章节' : '视频'} <strong>"{displayTitle}"</strong> 的下载状态吗？
 				<br />
-				此操作会将所有的失败状态重置为未开始，<span class="text-destructive font-medium"
-					>无法撤销</span
+				此操作会将{isManga ? '该章节所有' : '所有'}的失败状态重置为未开始，<span
+					class="text-destructive font-medium">无法撤销</span
 				>。
 			</AlertDialog.Description>
 		</AlertDialog.Header>
@@ -316,7 +317,7 @@
 				</div>
 				<p class="text-xs leading-relaxed text-orange-700">
 					除重置失败状态外还会检查修复任务状态的标识位 <br />
-					版本升级引入新任务时勾选该选项进行重置，可以允许旧视频执行新任务
+					版本升级引入新任务时勾选该选项进行重置，可以允许旧{isManga ? '章节' : '视频'}执行新任务
 				</p>
 			</div>
 		</div>
@@ -342,20 +343,22 @@
 <AlertDialog.Root bind:open={clearAndResetDialogOpen}>
 	<AlertDialog.Content>
 		<AlertDialog.Header>
-			<AlertDialog.Title>清空重置视频</AlertDialog.Title>
+			<AlertDialog.Title>{isManga ? '清空重置章节' : '清空重置视频'}</AlertDialog.Title>
 			<AlertDialog.Description>
-				确定要清空重置视频 <strong>"{displayTitle}"</strong> 吗？
+				确定要清空重置{isManga ? '章节' : '视频'} <strong>"{displayTitle}"</strong> 吗？
 				<br />
 				<br />
 				此操作会：
 				<ul class="mt-2 ml-4 list-disc space-y-1">
-					<li>将视频状态重置为未开始</li>
-					<li>删除所有分页信息</li>
-					<li class="text-destructive font-medium">删除视频对应的文件夹</li>
+					<li>{isManga ? '将章节状态重置为未开始' : '将视频状态重置为未开始'}</li>
+					<li>{isManga ? '删除所有漫画页面信息' : '删除所有分页信息'}</li>
+					<li class="text-destructive font-medium">
+						{isManga ? '删除本地 CBZ 文件及 .pages 暂存目录' : '删除视频对应的文件夹'}
+					</li>
 				</ul>
 				<br />
-				该功能可在多页视频变更后手动触发全量更新，执行后<span class="text-destructive font-medium"
-					>无法撤销</span
+				该功能可在{isManga ? '漫画页面' : '多页视频'}变更后手动触发全量更新，执行后<span
+					class="text-destructive font-medium">无法撤销</span
 				>。
 			</AlertDialog.Description>
 		</AlertDialog.Header>

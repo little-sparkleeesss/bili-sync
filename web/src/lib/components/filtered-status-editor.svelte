@@ -166,6 +166,11 @@
 						当前包含漫画章节：为避免任务含义混淆，本次批量修改仅作用于普通视频（跳过漫画章节/页面）。如需修改漫画章节或页面状态，请在上方「来源」中筛选具体的漫画源后再操作。
 					</div>
 				{/if}
+				{#if scope !== 'video'}
+					<div class="text-muted-foreground leading-relaxed">
+						分页尚未填充的漫画章节暂不可修改章节状态，批量更新时会自动跳过。
+					</div>
+				{/if}
 			</SheetDescription>
 		</SheetHeader>
 

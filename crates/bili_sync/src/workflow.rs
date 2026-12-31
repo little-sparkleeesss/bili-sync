@@ -10,7 +10,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Alias, ExprTrait, Func};
-use sea_orm::{IntoSimpleExpr, TransactionTrait};
+use sea_orm::{IntoSimpleExpr, QuerySelect, TransactionTrait};
 use tokio::fs;
 
 use crate::adapter::{VideoSource, VideoSourceEnum, manga_first_scan_and_latest, manga_incremental_ep_ids};
@@ -93,8 +93,15 @@ pub async fn refresh_video_source<'a>(
     connection: &DatabaseConnection,
 ) -> Result<()> {
     video_source.log_refresh_video_start();
+    let is_manga = matches!(video_source, VideoSourceEnum::Manga(_));
     let latest_row_at = video_source.get_latest_row_at().and_utc();
-    let mut max_datetime = latest_row_at;
+    let now = chrono::Utc::now();
+    // 漫画源若存量水位已被推到未来, 先钳制回当前时间
+    let mut max_datetime = if is_manga && latest_row_at > now {
+        now
+    } else {
+        latest_row_at
+    };
     let mut error = Ok(());
     let mut video_streams = video_streams
         .enumerate()
@@ -116,7 +123,8 @@ pub async fn refresh_video_source<'a>(
                     // 此时获取到的第二页视频比第一页的还要新，因此为了确保正确，理应对每一页的第一个视频进行时间比较
                     // 但在 streams 的抽象下，无法判断具体是在哪里分页的，所以暂且对每个视频都进行比较，应该不会有太大性能损失
                     let release_datetime = v.release_datetime();
-                    if release_datetime > &max_datetime {
+                    // 漫画源忽略未来排期章节对水位的推进, 避免水位被推到未来导致正常新章被跳过
+                    if release_datetime > &max_datetime && !(is_manga && release_datetime > &now) {
                         max_datetime = *release_datetime;
                     }
                     futures::future::ready(video_source.should_take(*idx, release_datetime, &latest_row_at))
@@ -919,12 +927,19 @@ async fn process_manga_source(
     let comic = fetch_comic_detail(&manga_source.comic_id.to_string(), &manga_context).await?;
     // 必须在 refresh_video_source 插入新章节之前查询首次扫描标记与 latest_row_at
     let (is_first_scan, latest_row_at) = manga_first_scan_and_latest(&manga_source, connection).await?;
+    let manga_id = manga_source.id;
     crate::adapter::refresh_manga_metadata(&mut manga_source, &comic, connection).await?;
 
     let video_source = VideoSourceEnum::Manga(manga_source);
-    let filter_ep_ids = manga_incremental_ep_ids(&comic, is_first_scan, latest_row_at);
-    let video_stream = comic_into_video_stream(comic.clone(), Some(filter_ep_ids));
-    refresh_video_source(&video_source, video_stream, connection).await?;
+    refresh_manga_video_stream(
+        &video_source,
+        manga_id,
+        &comic,
+        is_first_scan,
+        latest_row_at,
+        connection,
+    )
+    .await?;
 
     video_source.log_fetch_video_start();
     fill_manga_videos(&video_source, &comic, connection).await?;
@@ -945,6 +960,62 @@ async fn process_manga_source(
     .await?;
     if download_notify_info.should_notify() {
         notify(config, bili_client, download_notify_info);
+    }
+    Ok(())
+}
+
+/// 计算本轮漫画增量筛选的 ep_id 集合: 在 pubtime > latest_row_at 的基础上,
+/// 排除数据库中已存在的章节, 避免未来 pubtime 的已入库章节每轮重复进入增量流.
+async fn manga_incremental_filter_ids(
+    manga_id: i32,
+    comic: &MangaComic,
+    is_first_scan: bool,
+    latest_row_at: chrono::DateTime<chrono::Utc>,
+    connection: &DatabaseConnection,
+) -> Result<HashSet<String>> {
+    let mut filter_ep_ids = manga_incremental_ep_ids(comic, is_first_scan, latest_row_at);
+    if !filter_ep_ids.is_empty() {
+        let existing_bvids: Vec<String> = video::Entity::find()
+            .filter(video::Column::MangaId.eq(manga_id))
+            .filter(video::Column::Bvid.is_in(filter_ep_ids.iter().cloned()))
+            .select_only()
+            .column(video::Column::Bvid)
+            .into_tuple::<String>()
+            .all(connection)
+            .await?;
+        for bvid in existing_bvids {
+            filter_ep_ids.remove(&bvid);
+        }
+    }
+    Ok(filter_ep_ids)
+}
+
+/// 刷新漫画源视频流并钳制水位:
+/// 1) 旧版本可能已把 latest_row_at 推到未来, 本轮筛选先按当前时间截断;
+/// 2) refresh_video_source 已忽略未来章节对水位的推进, 这里再兜底把仍大于当前时间的存量水位钳回当前时间.
+async fn refresh_manga_video_stream(
+    video_source: &VideoSourceEnum,
+    manga_id: i32,
+    comic: &MangaComic,
+    is_first_scan: bool,
+    latest_row_at: chrono::DateTime<chrono::Utc>,
+    connection: &DatabaseConnection,
+) -> Result<()> {
+    let now = chrono::Utc::now();
+    let effective_latest = latest_row_at.min(now);
+    let filter_ep_ids =
+        manga_incremental_filter_ids(manga_id, comic, is_first_scan, effective_latest, connection).await?;
+    let video_stream = comic_into_video_stream(comic.clone(), Some(filter_ep_ids));
+    refresh_video_source(video_source, video_stream, connection).await?;
+    let stored = manga::Entity::find_by_id(manga_id).one(connection).await?;
+    if let Some(stored) = stored {
+        let now = chrono::Utc::now();
+        if stored.latest_row_at.and_utc() > now {
+            video_source
+                .update_latest_row_at(now.naive_utc())
+                .save(connection)
+                .await?;
+        }
     }
     Ok(())
 }
@@ -1333,6 +1404,118 @@ mod tests {
             .map(|(v, _)| v.bvid.as_str())
             .collect::<HashSet<_>>();
         assert_eq!(pending_bvids, HashSet::from(["3001", "3002", "3005"]));
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn manga_watermark_clamped_and_future_episode_not_reselected() {
+        let (dir, db) = setup_temp_db("manga-watermark").await;
+        let epoch = chrono::DateTime::<Utc>::from_timestamp(0, 0).unwrap();
+        let source = setup_manga_source(&db, epoch.naive_utc()).await;
+        let source_enum = VideoSourceEnum::Manga(source.clone());
+        let now = Utc::now();
+        let old_pub = now - chrono::Duration::days(1);
+        let future_pub = now + chrono::Duration::days(2);
+        let mut comic = MangaComic {
+            title: "测试漫画".to_string(),
+            author: "作者".to_string(),
+            intro: "简介".to_string(),
+            cover: String::new(),
+            is_finish: false,
+            episodes: vec![
+                sample_episode("4001", 1.0, old_pub, false),
+                sample_episode("4002", 2.0, future_pub, false),
+            ],
+        };
+
+        // (a) 首次扫描含未来 pubtime 章节: 正常入库, 水位不得被推到未来
+        let (is_first, latest) = manga_first_scan_and_latest(&source, &db).await.unwrap();
+        assert!(is_first);
+        refresh_manga_video_stream(&source_enum, source.id, &comic, is_first, latest, &db)
+            .await
+            .unwrap();
+        let reloaded = manga::Entity::find_by_id(source.id).one(&db).await.unwrap().unwrap();
+        assert!(
+            reloaded.latest_row_at.and_utc() <= Utc::now(),
+            "watermark must be clamped to now, got {}",
+            reloaded.latest_row_at
+        );
+        let bvids: HashSet<String> = video::Entity::find()
+            .filter(video::Column::MangaId.eq(source.id))
+            .all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.bvid)
+            .collect();
+        assert_eq!(bvids, HashSet::from(["4001".to_string(), "4002".to_string()]));
+
+        // (b) 下一轮: 已入库的未来章节不再进入增量流, 新发布的正常章节(now - 1min)能被收进
+        let normal_pub = Utc::now() - chrono::Duration::minutes(1);
+        comic.episodes.push(sample_episode("4003", 3.0, normal_pub, false));
+        let (is_first2, latest2) = manga_first_scan_and_latest(&reloaded, &db).await.unwrap();
+        assert!(!is_first2);
+        let filter_ids = manga_incremental_filter_ids(source.id, &comic, is_first2, latest2, &db)
+            .await
+            .unwrap();
+        assert_eq!(filter_ids, HashSet::from(["4003".to_string()]));
+        refresh_manga_video_stream(&source_enum, source.id, &comic, is_first2, latest2, &db)
+            .await
+            .unwrap();
+        let reloaded2 = manga::Entity::find_by_id(source.id).one(&db).await.unwrap().unwrap();
+        assert!(reloaded2.latest_row_at.and_utc() <= Utc::now());
+        let bvids2: HashSet<String> = video::Entity::find()
+            .filter(video::Column::MangaId.eq(source.id))
+            .all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.bvid)
+            .collect();
+        assert_eq!(
+            bvids2,
+            HashSet::from(["4001".to_string(), "4002".to_string(), "4003".to_string()])
+        );
+
+        // 再次下一轮: 无新章节时增量筛选为空, 未来章节不会每轮重复选中
+        let (is_first3, latest3) = manga_first_scan_and_latest(&reloaded2, &db).await.unwrap();
+        assert!(!is_first3);
+        let filter_ids3 = manga_incremental_filter_ids(source.id, &comic, is_first3, latest3, &db)
+            .await
+            .unwrap();
+        assert!(filter_ids3.is_empty(), "unexpected incremental ids: {filter_ids3:?}");
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn manga_refresh_clamps_legacy_future_watermark() {
+        let (dir, db) = setup_temp_db("manga-watermark-legacy").await;
+        let now = Utc::now();
+        let source = setup_manga_source(&db, (now + chrono::Duration::days(1)).naive_utc()).await;
+        let source_enum = VideoSourceEnum::Manga(source.clone());
+        let comic = MangaComic {
+            title: "测试漫画".to_string(),
+            author: "作者".to_string(),
+            intro: String::new(),
+            cover: String::new(),
+            is_finish: false,
+            episodes: vec![sample_episode("4101", 1.0, now - chrono::Duration::minutes(5), false)],
+        };
+        let (is_first, latest) = manga_first_scan_and_latest(&source, &db).await.unwrap();
+        assert!(is_first);
+        refresh_manga_video_stream(&source_enum, source.id, &comic, is_first, latest, &db)
+            .await
+            .unwrap();
+        let reloaded = manga::Entity::find_by_id(source.id).one(&db).await.unwrap().unwrap();
+        assert!(
+            reloaded.latest_row_at.and_utc() <= Utc::now(),
+            "legacy future watermark must be clamped, got {}",
+            reloaded.latest_row_at
+        );
 
         drop(db);
         let _ = tokio::fs::remove_dir_all(&dir).await;
