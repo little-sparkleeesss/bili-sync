@@ -11,13 +11,128 @@ const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
 const vm = require("vm");
+const net = require("net");
+const dns = require("dns");
+const https = require("https");
 const { spawn, spawnSync } = require("child_process");
+
+// Hard network guard: tests may only talk to loopback. Installed before requiring the signer.
+function isLoopbackHost(host) {
+  const text = String(host || "")
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase();
+  if (!text || text === "localhost") return true;
+  const family = net.isIP(text);
+  if (family === 4) return text.startsWith("127.");
+  if (family === 6) return text === "::1" || text === "0:0:0:0:0:0:0:1";
+  return false;
+}
+
+function hostFromConnectArgs(args) {
+  if (!args.length) return "localhost";
+  let first = args[0];
+  if (Array.isArray(first)) first = first[0];
+  if (first && typeof first === "object") {
+    if (first.path) return null;
+    return first.host || "localhost";
+  }
+  if (typeof first === "string" && !/^\d+$/.test(first)) return null;
+  if (typeof args[1] === "string") return args[1];
+  return "localhost";
+}
+
+const originalSocketConnect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) {
+  const host = hostFromConnectArgs(args);
+  if (host !== null && !isLoopbackHost(host)) {
+    throw new Error("Blocked non-loopback network connection: " + host);
+  }
+  return originalSocketConnect.apply(this, args);
+};
+
+const originalDnsLookup = dns.lookup;
+dns.lookup = function (hostname, options, callback) {
+  let opts = options;
+  let cb = callback;
+  if (typeof options === "function") {
+    cb = options;
+    opts = {};
+  }
+  if (!isLoopbackHost(hostname)) {
+    const err = new Error("Blocked non-loopback DNS lookup: " + hostname);
+    err.code = "ENETUNREACH";
+    if (typeof cb === "function") process.nextTick(cb, err);
+    return;
+  }
+  return originalDnsLookup.call(dns, hostname, opts, cb);
+};
+if (dns.promises && typeof dns.promises.lookup === "function") {
+  const originalPromisesLookup = dns.promises.lookup;
+  dns.promises.lookup = async function (hostname, options) {
+    if (!isLoopbackHost(hostname)) {
+      throw new Error("Blocked non-loopback DNS lookup: " + hostname);
+    }
+    return originalPromisesLookup.call(dns.promises, hostname, options);
+  };
+}
+
+const TEST_TLS_CERT = `-----BEGIN CERTIFICATE-----
+MIIDBDCCAeygAwIBAgIUYynyOQbk+WW1/uQteVbc930OqjEwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJMTI3LjAuMC4xMB4XDTI2MTIzMTAyMzIwM1oXDTM2MTIy
+ODAyMzIwM1owFDESMBAGA1UEAwwJMTI3LjAuMC4xMIIBIjANBgkqhkiG9w0BAQEF
+AAOCAQ8AMIIBCgKCAQEA/UK9ijMWnsvg2gnzCr0BvlhSMMRKCZ4nVNuCl4LRwmzu
+Q3Svod6aLlCCdYjJUJirtF57blV8kLIBXfo5G7EZLjLM4WUrXht+EW/oLKngRCRk
+Rha2rxQ/2VVbNNw4nTy9ORiWAlCDbjixTcPAKJX59FXvYRbPxi3l0L98xW+Xk+wP
+zOR9tjbVbkZ9Qm5h7/UqIpm/Mzyf2wct0AlbNybCHh05ajhI3eEie+FS1QYtVpo0
+K5vFbEwE2UD+RfcNMX7CYbXf96NbNf6VsXhXBl0gw2r+mPCIep2r5D5mkbC+1Upf
+mKzLBzaG8VIHYwM9GqJ0T7ki4I6NYfCMTM7WiqcXWQIDAQABo04wTDAdBgNVHQ4E
+FgQUQEDXRghml7v0owyvHlYULusg4wQwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREE
+EzARhwR/AAABgglsb2NhbGhvc3QwDQYJKoZIhvcNAQELBQADggEBAKCmI7rbkHz5
+8COI5Esdstd7bxDkITjsP6Bf7x1cRT+JTNsOPQQ3SY1KQB0rDHW0VXo0umjdPhMJ
+ccA1wa7Sn/lMC86b/ook5S2+yhpnh8V/0XGUG0c+gY1dkgmh21/PlcdDaTSMUBcP
+kDFiLR5wCDCEaPpn3UEiU+NWZ37FC4XA2uJDx4wSbjw/9KgPzCHS8JeknpKgDIIr
+TIBdlnRN3ZZvPoks793pJsuzulR5TQy2qdwG8Dl4j3vd9sFXLr8dvqre9IS2MGFr
+uvoFlHuKR1M8o07Beot4W0MTVxhlqtDoEafN5BKABVfapqEekagfRgDdzKfBZ1J7
+Fmaql/pcsS4=
+-----END CERTIFICATE-----
+`;
+const TEST_TLS_KEY = `-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQD9Qr2KMxaey+Da
+CfMKvQG+WFIwxEoJnidU24KXgtHCbO5DdK+h3pouUIJ1iMlQmKu0XntuVXyQsgFd
++jkbsRkuMszhZSteG34Rb+gsqeBEJGRGFravFD/ZVVs03DidPL05GJYCUINuOLFN
+w8Aolfn0Ve9hFs/GLeXQv3zFb5eT7A/M5H22NtVuRn1CbmHv9Soimb8zPJ/bBy3Q
+CVs3JsIeHTlqOEjd4SJ74VLVBi1WmjQrm8VsTATZQP5F9w0xfsJhtd/3o1s1/pWx
+eFcGXSDDav6Y8Ih6navkPmaRsL7VSl+YrMsHNobxUgdjAz0aonRPuSLgjo1h8IxM
+ztaKpxdZAgMBAAECggEAKhjFY6rhSCzwZ52+wdqv5wFMTCHcgqPAuuiv2NpcXnp3
+0kubhAb5ztgAD2RYviZaaCVKVAkupuiHtKTKiFFUM6srBg4oesCMIH7e80mbZwg7
+iLDu1cRCZrA69FrkqDI3670r9h+G8TPIOPpgPv7K6PO90gAWMkVfzWZ+6VyGsAX4
+5hIxWtjIcJdScVCUK1W88i/dlThtsDPnnFDw8wo+w8QSF7h0umjMwv6MgjwyejYL
+Actho9CrprG7Tf8RnmPqc4co3SpHaI4gJ8EpEBJAoASZ2lAbpnhwte9M5sbO0sGv
+jXCBAabOwMcHNUKn1Rt4kGouInYdWsd/TTBzaaljpwKBgQD/rRAjaue2+5cd0vd4
+h273T/JWJHDmvTRwR0x5abpn++1Z6ZST8UaZ091LATWJp7wItZkPiqHwk69nVHi9
+XiRUNWOhQp7y5NOpMtLoUWegeSkdHg3J8hs2k4lc5jAc09FRJ5iN2RHGAtMhqBGy
+f0FvVQo5gqzs7y34BdcCabfYqwKBgQD9lOTUAET+zs/HYrQPTfKWOw7pMN7yznjw
+RBelQSVKupcK4Ir5Uyt6trg3/AflLjEV1TNzmCv6RZtRmbkSTYrAJ7NryOIhcbb3
+9zTz6aCdFVFV0e57x2fpFJfguAvzpOS3Lq2CR3IqbBkSNZ44F2T5p6CrVaB9Bi4+
+ZCNBM9JYCwKBgQCN2W6Ct+Um2B7XJRy3eixOecRxlnYtDfvx7xy2n7oTxunAYJ9W
+FR6eabT00A7r+GuSSW5J+RgvaUB/i5YROhHdxmEoLtYQ3HOyA8iPq9paZd4xkWMF
+D5WZifFD4VIALGSNKfKxgCUkPpz0p1JqPcAIDJ5HmgBm06wlVtgbNpwRUQKBgDdF
+1h7ztBZKY/XU6OSRG/htBRIFKgOIx8mvPewyZ/uC8ltXmFNCMq771um1EM9+owpc
+P2vJ1oQl2fYOaM25gy3hOXWcAtZBYB1qj+s+mFjFBcaMDMyEKX0flP9RfqFr5sKa
+9Qz5n8PpbgmPEF6vkr3sMNRHxMSbrUbCMwEKV6YDAoGBAJCCW3e24lEbG8XPrIal
+GzUfQ2XMNTnbRGSOGabEU2E6d+6L+dNRWyRjHXDeujQvE/ldxf+VM8Hjyq9EWOL2
+uy4P6V7+nF1gpkkDOwnwgk6j8kNi+vRkTLvpeHTBq7AzDLPjtuAEc8hZdyYa93ul
+hgeRZIgLfeE8VaWLfZnuQHrz
+-----END PRIVATE KEY-----
+`;
 
 const signerPath = path.resolve(__dirname, "..", "manga-signer.cjs");
 
 const baseTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manga-signer-test-"));
 const mainCacheDir = path.join(baseTmpDir, "cache");
 fs.mkdirSync(mainCacheDir, { recursive: true, mode: 0o700 });
+const certPath = path.join(baseTmpDir, "test-cert.pem");
+fs.writeFileSync(certPath, TEST_TLS_CERT);
 
 process.env.MANGA_CACHE = mainCacheDir;
 process.env.MANGA_QUIET = "1";
@@ -76,6 +191,81 @@ function makeLineReader(stream) {
 
 function hexToBytes(hex) {
   return Uint8Array.from(Buffer.from(hex, "hex"));
+}
+
+function listen(server) {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", reject);
+      resolve(server.address().port);
+    });
+  });
+}
+
+async function closeServer(server) {
+  if (!server) return;
+  try {
+    if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+  } catch (_) {
+    /* ignore */
+  }
+  await new Promise((resolve) => {
+    try {
+      server.close(() => resolve());
+    } catch (_) {
+      resolve();
+    }
+  });
+}
+
+function createConnectProxy() {
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    let buf = "";
+    let connected = false;
+    socket.on("data", (chunk) => {
+      if (connected) {
+        socket.destroy();
+        return;
+      }
+      buf += chunk.toString("latin1");
+      if (!buf.startsWith("CONNECT")) {
+        socket.destroy();
+        return;
+      }
+      if (buf.includes("\r\n\r\n")) {
+        connected = true;
+        socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
+        setTimeout(() => {
+          try {
+            socket.destroy();
+          } catch (_) {
+            /* ignore */
+          }
+        }, 50);
+      }
+    });
+  });
+  return {
+    server,
+    async start() {
+      return listen(server);
+    },
+    async stop() {
+      for (const socket of sockets) {
+        try {
+          socket.destroy();
+        } catch (_) {
+          /* ignore */
+        }
+      }
+      await closeServer(server);
+    },
+  };
 }
 
 // ---------------------------------------------------------------- 1. Sandbox & WebCrypto bridge
@@ -367,6 +557,15 @@ test("buildChapterPages validates token count, path and URL and appends code onc
   assert.throws(() => signer.buildChapterPages(1, [], [], "K"), /no pages/);
   // Non-array tokens.
   assert.throws(() => signer.buildChapterPages(1, images, null, "K"), /invalid format/);
+
+  // Protocol-relative URL is upgraded to https and gets code appended once.
+  const proto = signer.buildChapterPages(
+    1,
+    [{ path: "p.jpg", x: 1, y: 2 }],
+    [{ path: "p.jpg", complete_url: "//mangaup.hdslb.com/cpx?token=abc", hit_encrpyt: true }],
+    "K"
+  );
+  assert.equal(proto.pages[0].url, "https://mangaup.hdslb.com/cpx?token=abc&code=DanmakuInfo");
 });
 
 // ---------------------------------------------------------------- 6. Cache & pure helpers
@@ -582,6 +781,564 @@ test("serve exits 0 on stdin EOF", async () => {
     });
   });
   assert.equal(exitCode, 0);
+});
+
+test("awaitContext releases tracked promise entries on resolve, reject and timeout", async () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  const originalTrack = bridge.trackPromise;
+  let lastId = null;
+  const wrapped = Object.assign({}, bridge, {
+    trackPromise(promise) {
+      lastId = originalTrack(promise);
+      return lastId;
+    },
+  });
+  assert.equal(typeof bridge.releasePromise, "function");
+  assert.equal(vm.runInContext("typeof globalThis.__releasePromise", ctx), "undefined");
+
+  const resolved = vm.runInContext("Promise.resolve('ok-value')", ctx);
+  assert.equal(await signer.awaitContext(wrapped, resolved, 2000), "ok-value");
+  assert.equal(typeof lastId, "number");
+  let entry = bridge.pollPromise(lastId);
+  assert.equal(entry.state, 2);
+  assert.match(String(entry.error && entry.error.message), /未知异步任务/);
+
+  const rejected = vm.runInContext("Promise.reject(new Error('boom-xyz'))", ctx);
+  let caught = null;
+  try {
+    await signer.awaitContext(wrapped, rejected, 2000);
+  } catch (e) {
+    caught = e;
+  }
+  assert.ok(caught);
+  assert.match(String(caught.message), /boom-xyz/);
+  entry = bridge.pollPromise(lastId);
+  assert.equal(entry.state, 2);
+  assert.match(String(entry.error && entry.error.message), /未知异步任务/);
+
+  const pending = vm.runInContext("new Promise(function(){})", ctx);
+  await assert.rejects(() => signer.awaitContext(wrapped, pending, 50), /超时/);
+  entry = bridge.pollPromise(lastId);
+  assert.equal(entry.state, 2);
+  assert.match(String(entry.error && entry.error.message), /未知异步任务/);
+
+  const manualId = bridge.trackPromise(vm.runInContext("Promise.resolve(1)", ctx));
+  assert.equal(bridge.releasePromise("1"), false);
+  assert.equal(bridge.releasePromise(null), false);
+  assert.equal(bridge.releasePromise(1.5), false);
+  assert.equal(bridge.releasePromise("toString"), false);
+  assert.equal(bridge.releasePromise(manualId), true);
+  assert.equal(bridge.releasePromise(manualId), false);
+  assert.equal(bridge.pollPromise(manualId).state, 2);
+});
+
+test("clearSandboxCryptoKeys resets spNK cache before clearing host keys and decrypt still works", async () => {
+  const bridge = signer.createContext();
+  const ctx = bridge.ctx;
+  try {
+    await signer.awaitContext(
+      bridge,
+      vm.runInContext(
+        "crypto.subtle.importKey('raw', new Uint8Array(16), {name:'AES-GCM'}, false, ['encrypt','decrypt']).then(function(k){ return k.__k; })",
+        ctx
+      ),
+      5000
+    );
+    const before = signer.getSandboxCryptoKeyCountForTest();
+    assert.ok(before >= 1);
+    const events = [];
+    const rt = {
+      spNK: {
+        clearImageKeys: async () => {
+          events.push("clearImageKeys:" + signer.getSandboxCryptoKeyCountForTest());
+        },
+      },
+    };
+    await signer.clearSandboxCryptoKeys(rt);
+    assert.deepEqual(events, ["clearImageKeys:" + before]);
+    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
+
+    const roundTrip = vm.runInContext(
+      `(function() {
+        const keyBytes = crypto.getRandomValues(new Uint8Array(16));
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const pt = new Uint8Array([1, 2, 3, 4, 5]);
+        return crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt'])
+          .then(function(k) {
+            return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, k, pt)
+              .then(function(ct) { return crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, k, ct); })
+              .then(function(out) { return Array.from(new Uint8Array(out)).join(','); });
+          });
+      })()`,
+      ctx
+    );
+    assert.equal(await signer.awaitContext(bridge, roundTrip, 10000), "1,2,3,4,5");
+
+    await assert.rejects(
+      () =>
+        signer.clearSandboxCryptoKeys({
+          spNK: {
+            clearImageKeys: async () => {
+              throw new Error("clear-image-keys-boom");
+            },
+          },
+        }),
+      /clear-image-keys-boom/
+    );
+  } finally {
+    await signer.clearSandboxCryptoKeys({ spNK: {} });
+  }
+});
+
+test("serve does not crash when proxy or target is an IP literal", async () => {
+  const proxy = createConnectProxy();
+  const proxyPort = await proxy.start();
+  const child = spawn(process.execPath, [signerPath, "serve"], {
+    env: cleanEnv({ MANGA_PROXY: "" }),
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderrBuf = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (d) => {
+    stderrBuf += d;
+  });
+  const reader = makeLineReader(child.stdout);
+  const send = (obj) => child.stdin.write(JSON.stringify(obj) + "\n");
+  const outDir = fs.mkdtempSync(path.join(baseTmpDir, "proxy-"));
+  try {
+    const cases = [
+      { id: 1, proxy: "http://127.0.0.1:" + proxyPort, url: "https://127.0.0.1:1/a.jpg" },
+      { id: 2, proxy: "http://127.0.0.1:" + proxyPort, url: "https://1.2.3.4/a.jpg" },
+      { id: 3, proxy: "https://127.0.0.1:" + proxyPort, url: "https://127.0.0.1:1/a.jpg" },
+    ];
+    for (const c of cases) {
+      send({
+        id: c.id,
+        cmd: "fetch-images",
+        args: { images: [{ url: c.url, out: path.join(outDir, "out-" + c.id + ".jpg") }], concurrency: 1 },
+        proxy: c.proxy,
+        no_proxy: "",
+      });
+      const res = JSON.parse(await reader.next(8000));
+      assert.equal(res.id, c.id);
+      assert.equal(res.ok, true, `request ${c.id} should return NDJSON instead of crashing: ${JSON.stringify(res)}`);
+      assert.equal(res.api_calls, 0);
+      assert.equal(res.result.results.length, 1);
+      assert.equal(res.result.results[0].ok, false);
+      assert.equal(typeof res.result.results[0].error, "string");
+      assert.ok(res.result.results[0].error.length > 0);
+      assert.equal(res.result.results[0].error.includes("Setting the TLS ServerName to an IP address"), false);
+      assert.equal(stderrBuf.includes("ERR_INVALID_ARG_VALUE"), false);
+      assert.equal(child.exitCode, null, "serve child must stay alive");
+    }
+
+    send({ id: 4, cmd: "fetch-images", args: {} });
+    const r4 = JSON.parse(await reader.next(8000));
+    assert.equal(r4.id, 4);
+    assert.equal(r4.ok, true);
+    assert.deepEqual(r4.result, { results: [] });
+
+    send({ id: 5, cmd: "shutdown" });
+    const r5 = JSON.parse(await reader.next(8000));
+    assert.equal(r5.ok, true);
+    const exitCode = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("serve did not exit after shutdown")), 5000);
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+    assert.equal(exitCode, 0);
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await proxy.stop();
+  }
+});
+
+test("api_calls counts only Twirp requests, not redirects", async () => {
+  let redirectNext = false;
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (redirectNext && req.url.startsWith("/twirp/")) {
+        redirectNext = false;
+        res.writeHead(302, { Location: "/twirp-redirected" });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: 0, data: { ok: true } }));
+    });
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  const origOrigin = process.env.MANGA_ORIGIN;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  process.env.MANGA_ORIGIN = "https://127.0.0.1:" + port;
+  try {
+    signer.resetApiCalls();
+    assert.equal(signer.getApiCalls(), 0);
+    const bridge = signer.createContext();
+    const ctx = bridge.ctx;
+    vm.runInContext(
+      "globalThis.__testSpNK = { I: function() { return Promise.resolve('test-sign'); }, D: function() { return Promise.resolve(''); } };",
+      ctx
+    );
+    const rt = { bridge, ctx, spNK: ctx.__testSpNK };
+
+    const res1 = await signer.sendTwirp("ComicDetail", { comic_id: 1 }, undefined, "SN", rt, {
+      m2: false,
+      allowPlaintext: true,
+    });
+    assert.equal(res1.error, undefined);
+    assert.deepEqual(res1.data, { ok: true });
+    assert.equal(signer.getApiCalls(), 1);
+
+    signer.resetApiCalls();
+    redirectNext = true;
+    const res2 = await signer.sendTwirp("ComicDetail", { comic_id: 1 }, undefined, "SN", rt, {
+      m2: false,
+      allowPlaintext: true,
+    });
+    assert.equal(res2.error, undefined);
+    assert.deepEqual(res2.data, { ok: true });
+    assert.equal(signer.getApiCalls(), 1, "one Twirp call with a redirect still counts once");
+
+    signer.resetApiCalls();
+    assert.equal(signer.getApiCalls(), 0);
+  } finally {
+    if (origOrigin === undefined) delete process.env.MANGA_ORIGIN;
+    else process.env.MANGA_ORIGIN = origOrigin;
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    await closeServer(server);
+  }
+});
+
+test("CLI fetch-images reports api_calls 0 for plaintext CDN downloads and redirects", async () => {
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    req.resume();
+    if (req.url === "/redirect.jpg") {
+      res.writeHead(302, { Location: "/img.jpg" });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "image/jpeg" });
+    res.end(Buffer.from("ffd8ffe000104a46494600010100000100010000", "hex"));
+  });
+  const port = await listen(server);
+  const outDir = fs.mkdtempSync(path.join(baseTmpDir, "fetch-"));
+  try {
+    const args = {
+      images: [
+        { url: "https://127.0.0.1:" + port + "/img.jpg", out: path.join(outDir, "a.jpg") },
+        { url: "https://127.0.0.1:" + port + "/redirect.jpg", out: path.join(outDir, "b.jpg") },
+      ],
+      concurrency: 2,
+    };
+    const child = spawn(process.execPath, [signerPath, "fetch-images", JSON.stringify(args)], {
+      env: cleanEnv({ MANGA_PROXY: "", NODE_EXTRA_CA_CERTS: certPath }),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => {
+      stdout += d;
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d;
+    });
+    try {
+      const status = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error("CLI fetch-images timed out: " + stderr));
+        }, 8000);
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      assert.equal(status, 0, stderr);
+      const lines = stdout.trim().split("\n");
+      assert.equal(lines.length, 1);
+      const parsed = JSON.parse(lines[0]);
+      assert.equal(parsed.ok, true, parsed.error);
+      assert.equal(parsed.api_calls, 0);
+      assert.equal(parsed.result.results.length, 2);
+      assert.equal(parsed.result.results[0].ok, true);
+      assert.equal(parsed.result.results[0].format, "jpeg");
+      assert.equal(parsed.result.results[1].ok, true);
+      assert.equal(parsed.result.results[1].format, "jpeg");
+      assert.ok(fs.statSync(path.join(outDir, "b.jpg")).size > 0);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+    }
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test("runtime cache hit refreshes document.cookie and MC from current SESSION.cookie", async () => {
+  const dir = fs.mkdtempSync(path.join(baseTmpDir, "runtime-stub-"));
+  const files = {
+    wasmFile: path.join(dir, "stub.wasm"),
+    spNKFile: path.join(dir, "stub.spNK.js"),
+    cryptoFile: path.join(dir, "stub.crypto.js"),
+    fingerprintFile: path.join(dir, "stub.fingerprint.js"),
+    clientFile: path.join(dir, "stub.client.js"),
+  };
+  fs.writeFileSync(files.wasmFile, "stub-wasm-bytes");
+  fs.writeFileSync(
+    files.spNKFile,
+    "t.a0 = function() { return Promise.resolve(); };\n" +
+      "t.clearImageKeys = function() { return Promise.resolve(); };\n" +
+      "t.I = function() { return Promise.resolve('sig'); };\n" +
+      "t.D = function() { return Promise.resolve(''); };\n"
+  );
+  fs.writeFileSync(
+    files.cryptoFile,
+    "globalThis.CdnCryptoSDK = { installSDK: function() { return { m2: function() { return Promise.resolve('m2'); } }; } };\n"
+  );
+  fs.writeFileSync(files.fingerprintFile, "/* stub fingerprint */\n");
+  fs.writeFileSync(files.clientFile, "/* stub client */\n");
+  const meta = Object.assign(
+    { version: signer.META_VERSION, ready: true, sn: "STUBSN", updatedAt: "stub-1" },
+    files
+  );
+  const origCookie = signer.SESSION.cookie;
+  try {
+    signer.SESSION.cookie = "SESSDATA=first%20value; buvid3=b1";
+    const rt1 = await signer.runtime(meta);
+    assert.equal(vm.runInContext("document.cookie", rt1.ctx), "SESSDATA=first%20value; buvid3=b1");
+    assert.equal(vm.runInContext("MC.SESSDATA", rt1.ctx), "first value");
+    signer.SESSION.cookie = "SESSDATA=second; buvid3=b2";
+    const rt2 = await signer.runtime(meta);
+    assert.equal(rt2, rt1, "runtime should be served from cache");
+    assert.equal(vm.runInContext("document.cookie", rt2.ctx), "SESSDATA=second; buvid3=b2");
+    assert.equal(vm.runInContext("MC.SESSDATA", rt2.ctx), "second");
+    assert.equal(vm.runInContext("MC.buvid3", rt2.ctx), "b2");
+  } finally {
+    signer.SESSION.cookie = origCookie;
+  }
+});
+
+test("requestOnce enforces total timeout even when bytes keep trickling", async () => {
+  const sockets = new Set();
+  const intervals = new Set();
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    res.writeHead(200, { "Content-Type": "application/octet-stream" });
+    res.write(Buffer.from([0xff]));
+    const timer = setInterval(() => {
+      try {
+        res.write(Buffer.from([0xd8]));
+      } catch (_) {
+        /* ignore */
+      }
+    }, 1200);
+    intervals.add(timer);
+    const clear = () => {
+      clearInterval(timer);
+      intervals.delete(timer);
+    };
+    res.on("close", clear);
+    res.on("error", clear);
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  try {
+    const started = Date.now();
+    await assert.rejects(
+      () => signer.requestOnce("https://127.0.0.1:" + port + "/slow.jpg", { totalTimeoutMs: 1600 }),
+      /timed out.*total/i
+    );
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 1000, "should wait for total deadline, got " + elapsed + "ms");
+    assert.ok(elapsed < 4000, "total timeout should fire promptly, got " + elapsed + "ms");
+  } finally {
+    for (const timer of intervals) clearInterval(timer);
+    for (const socket of sockets) {
+      try {
+        socket.destroy();
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    await closeServer(server);
+  }
+});
+
+test("requestOnce clears total timeout timer after a fast response so child exits promptly", async () => {
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("fast");
+  });
+  const port = await listen(server);
+  try {
+    const script =
+      "const https = require('https');" +
+      "const s = require(" +
+      JSON.stringify(signerPath) +
+      ");" +
+      "s.requestOnce('https://127.0.0.1:" +
+      port +
+      "/fast').then(function(r) {" +
+      "  process.stdout.write(String(r.status) + ':' + r.buf.toString('utf8'));" +
+      "  https.globalAgent.destroy();" +
+      "}, function(e) { process.stderr.write(String(e && e.message)); process.exitCode = 1; });";
+    const child = spawn(process.execPath, ["-e", script], {
+      env: cleanEnv({ NODE_EXTRA_CA_CERTS: certPath }),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => {
+      stdout += d;
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d;
+    });
+    try {
+      const exitCode = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error("child did not exit promptly; total timeout timer may not be cleared"));
+        }, 3000);
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      assert.equal(exitCode, 0, stderr);
+      assert.equal(stdout, "200:fast");
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+    }
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test("fetchImages decrypts via stub runtime, releases tracked promises and clears sandbox keys", async () => {
+  const stubNames = {
+    wasmFile: "itest-stub.wasm",
+    spNKFile: "itest-stub.spNK.js",
+    cryptoFile: "itest-stub.crypto.js",
+    fingerprintFile: "itest-stub.fingerprint.js",
+    clientFile: "itest-stub.client.js",
+  };
+  const stubPaths = {};
+  for (const [key, name] of Object.entries(stubNames)) {
+    stubPaths[key] = path.join(mainCacheDir, name);
+  }
+  fs.writeFileSync(stubPaths.wasmFile, "itest-wasm-bytes");
+  fs.writeFileSync(
+    stubPaths.spNKFile,
+    "t.a0 = function() { return Promise.resolve(); };\n" +
+      "t.clearImageKeys = function() { globalThis.__clearImageKeysCalls = (globalThis.__clearImageKeysCalls || 0) + 1; return Promise.resolve(); };\n" +
+      "t.I = function() { return Promise.resolve('sig'); };\n" +
+      "t.D = function() { return Promise.resolve(''); };\n"
+  );
+  fs.writeFileSync(
+    stubPaths.cryptoFile,
+    "globalThis.CdnCryptoSDK = { installSDK: function() { return { m2: function() { return Promise.resolve('m2'); } }; } };\n"
+  );
+  fs.writeFileSync(stubPaths.fingerprintFile, "/* itest fingerprint */\n");
+  fs.writeFileSync(
+    stubPaths.clientFile,
+    "globalThis.a1_h17mj9 = function(key, input, url, mode) {" +
+      " return Promise.resolve({ code: 0, bcode: 0, data: Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]) });" +
+      " };\n"
+  );
+  const meta = Object.assign(
+    { version: signer.META_VERSION, ready: true, sn: "ITEST", updatedAt: "itest-1" },
+    stubNames
+  );
+  const metaFile = path.join(mainCacheDir, "meta.json");
+  const refreshFile = path.join(mainCacheDir, ".refresh-failed");
+  fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2));
+
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(Buffer.from([0x08, 0x99, 0x12, 0x34, 0x56, 0x78]));
+    });
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  try {
+    signer.SESSION.proxy = "";
+    signer.SESSION.noProxy = "";
+    signer.resetProxyStateForTest();
+    const rt = await signer.runtime(meta);
+    await signer.awaitContext(
+      rt.bridge,
+      vm.runInContext(
+        "crypto.subtle.importKey('raw', new Uint8Array(16), {name:'AES-GCM'}, false, ['encrypt','decrypt']).then(function(k){ return k.__k; })",
+        rt.ctx
+      ),
+      5000
+    );
+    assert.ok(signer.getSandboxCryptoKeyCountForTest() >= 1);
+    const trackedIds = [];
+    const origTrack = rt.bridge.trackPromise;
+    rt.bridge.trackPromise = function (promise) {
+      const id = origTrack(promise);
+      trackedIds.push(id);
+      return id;
+    };
+    const outFile = path.join(baseTmpDir, "itest-decrypted.jpg");
+    const result = await signer.COMMANDS["fetch-images"]({
+      images: [{ url: "https://127.0.0.1:" + port + "/enc.jpg", key: "PRIVATE_KEY", out: outFile }],
+      concurrency: 1,
+    });
+    assert.equal(result.results.length, 1);
+    assert.equal(result.results[0].ok, true, JSON.stringify(result));
+    assert.equal(result.results[0].format, "jpeg");
+    assert.equal(result.results[0].encrypted, true);
+    assert.equal(fs.readFileSync(outFile).subarray(0, 3).toString("hex"), "ffd8ff");
+    assert.equal(vm.runInContext("globalThis.__clearImageKeysCalls", rt.ctx), 1);
+    assert.equal(signer.getSandboxCryptoKeyCountForTest(), 0);
+    assert.ok(trackedIds.length >= 2);
+    for (const id of trackedIds) {
+      const entry = rt.bridge.pollPromise(id);
+      assert.equal(entry.state, 2);
+      assert.match(String(entry.error && entry.error.message), /未知异步任务/);
+    }
+  } finally {
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    try {
+      fs.unlinkSync(metaFile);
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      fs.unlinkSync(refreshFile);
+    } catch (_) {
+      /* ignore */
+    }
+    await closeServer(server);
+  }
 });
 
 test.after(() => {
