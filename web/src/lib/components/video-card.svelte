@@ -40,6 +40,9 @@
 
 	let forceReset = false;
 
+	// 对话框通过取消、Escape 或遮罩关闭时重置强制重置选项，避免下次打开残留
+	$: if (!resetDialogOpen) forceReset = false;
+
 	function getStatusText(status: number): string {
 		if (status === 7) {
 			return '已完成';
@@ -139,21 +142,27 @@
 
 	async function handleReset() {
 		resetting = true;
-		if (onReset) {
-			await onReset(forceReset);
+		try {
+			if (onReset) {
+				await onReset(forceReset);
+			}
+		} finally {
+			resetting = false;
+			resetDialogOpen = false;
+			forceReset = false;
 		}
-		resetting = false;
-		resetDialogOpen = false;
-		forceReset = false;
 	}
 
 	async function handleClearAndReset() {
 		clearAndResetting = true;
-		if (onClearAndReset) {
-			await onClearAndReset();
+		try {
+			if (onClearAndReset) {
+				await onClearAndReset();
+			}
+		} finally {
+			clearAndResetting = false;
+			clearAndResetDialogOpen = false;
 		}
-		clearAndResetting = false;
-		clearAndResetDialogOpen = false;
 	}
 
 	function handleViewDetail() {
