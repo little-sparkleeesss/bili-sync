@@ -302,6 +302,7 @@
 			pageTaskNames={videoData.video.manga_id != null
 				? ['-', '-', '-', '-', '页面下载']
 				: ['视频封面', '视频内容', '视频信息', '视频弹幕', '视频字幕']}
+			unfilledManga={videoData.video.manga_id != null && videoData.video.single_page == null}
 			onsubmit={handleStatusEditorSubmit}
 		/>
 	{/if}

@@ -23,6 +23,7 @@
 		loading = false,
 		taskNames = defaultVideoTaskNames,
 		pageTaskNames = defaultPageTaskNames,
+		unfilledManga = false,
 		onsubmit
 	}: {
 		open?: boolean;
@@ -31,6 +32,7 @@
 		loading?: boolean;
 		taskNames?: string[];
 		pageTaskNames?: string[];
+		unfilledManga?: boolean;
 		onsubmit: (request: UpdateVideoStatusRequest) => void;
 	} = $props();
 
@@ -67,6 +69,7 @@
 
 	// 重置单个视频任务到原始状态
 	function resetVideoTask(taskIndex: number) {
+		if (unfilledManga) return;
 		videoStatuses[taskIndex] = originalVideoStatuses[taskIndex];
 	}
 
@@ -79,6 +82,7 @@
 	}
 
 	function handleVideoStatusChange(taskIndex: number, newValue: number) {
+		if (unfilledManga) return;
 		videoStatuses[taskIndex] = newValue;
 	}
 
@@ -117,22 +121,25 @@
 	}
 
 	// 使用 $derived 创建派生状态
-	let hasAnyChanges = $derived(hasVideoChanges() || hasPageChanges());
+	// 未填充分页的漫画章节不可修改章节状态，提交按钮只随可编辑项变化
+	let hasAnyChanges = $derived((unfilledManga ? false : hasVideoChanges()) || hasPageChanges());
 
 	function buildRequest(): UpdateVideoStatusRequest {
 		const request: UpdateVideoStatusRequest = {};
 
 		request.video_updates = [];
-		videoStatuses.forEach((status, index) => {
-			// 漫画未使用的子任务以 '-' 占位，不允许也不会提交修改
-			if (taskNames[index] === '-') return;
-			if (status !== originalVideoStatuses[index]) {
-				request.video_updates!.push({
-					status_index: index,
-					status_value: status
-				});
-			}
-		});
+		if (!unfilledManga) {
+			videoStatuses.forEach((status, index) => {
+				// 漫画未使用的子任务以 '-' 占位，不允许也不会提交修改
+				if (taskNames[index] === '-') return;
+				if (status !== originalVideoStatuses[index]) {
+					request.video_updates!.push({
+						status_index: index,
+						status_value: status
+					});
+				}
+			});
+		}
 		request.page_updates = [];
 		pages.forEach((page) => {
 			const currentStatuses = pageStatuses[page.id] || [];
@@ -188,6 +195,13 @@
 
 		<div class="flex-1 overflow-y-auto px-6">
 			<div class="space-y-6 py-2">
+				{#if unfilledManga}
+					<div
+						class="rounded-md border border-orange-200 bg-orange-50 p-3 text-xs leading-relaxed text-orange-700"
+					>
+						分页尚未填充，扫描填充后可编辑章节状态。
+					</div>
+				{/if}
 				<div>
 					<h3 class="mb-4 text-base font-medium">视频状态</h3>
 					<div class="bg-card rounded-lg border p-4">
@@ -199,7 +213,7 @@
 									originalStatus={originalVideoStatuses[index] ?? 0}
 									onStatusChange={(newStatus) => handleVideoStatusChange(index, newStatus)}
 									onReset={() => resetVideoTask(index)}
-									disabled={loading || taskName === '-'}
+									disabled={loading || taskName === '-' || unfilledManga}
 								/>
 							{/each}
 						</div>

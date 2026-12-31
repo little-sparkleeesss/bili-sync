@@ -50,6 +50,7 @@ export interface VideoInfo {
 	submission_id?: number;
 	watch_later_id?: number;
 	manga_id?: number;
+	single_page?: boolean | null;
 }
 
 export interface VideosResponse {

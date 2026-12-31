@@ -95,6 +95,10 @@
 	let mangaPreviewLoading = false;
 	let mangaAutoFilledPath = '';
 
+	function isAbsolutePath(path: string): boolean {
+		return path.startsWith('/') || path.startsWith('\\') || /^[a-zA-Z]:[\\/]/.test(path);
+	}
+
 	function handleMangaComicIdInput() {
 		mangaPreview = null;
 		const shouldClearPath = mangaAutoFilledPath !== '' && mangaForm.path === mangaAutoFilledPath;
@@ -148,6 +152,8 @@
 	}
 
 	function openEvaluateRules(type: string, source: VideoSourceDetail) {
+		// 漫画源不使用过滤规则，不提供重新评估入口
+		if (type === 'manga') return;
 		evaluateSource = source;
 		evaluateType = type;
 		showEvaluateDialog = true;
@@ -176,11 +182,14 @@
 			});
 			if (response && response.data) {
 				showFullSyncDialog = false;
-				toast.success('全量更新成功', {
-					description: `已移除 ${response.data.removed_count} 个不存在的视频`
+				const isMangaSync = fullSyncType === 'manga';
+				toast.success(isMangaSync ? '全量更新漫画成功' : '全量更新成功', {
+					description: isMangaSync
+						? `已移除 ${response.data.removed_count} 个不存在的章节`
+						: `已移除 ${response.data.removed_count} 个不存在的视频`
 				});
 				if (response.data.warnings && response.data.warnings.length > 0) {
-					toast.warning('部分本地文件夹删除失败', {
+					toast.warning(isMangaSync ? '部分本地文件删除失败' : '部分本地文件夹删除失败', {
 						description: response.data.warnings.join('\n'),
 						duration: 10000,
 						descriptionClass: 'whitespace-pre-line'
@@ -342,8 +351,15 @@
 						return;
 					}
 					if (!mangaForm.path.trim() && pathResponse.data) {
-						mangaForm.path = pathResponse.data;
-						mangaAutoFilledPath = pathResponse.data;
+						if (isAbsolutePath(pathResponse.data)) {
+							mangaForm.path = pathResponse.data;
+							mangaAutoFilledPath = pathResponse.data;
+						} else {
+							toast.info('默认路径为相对路径', {
+								description:
+									'请手动填写该漫画作品目录的绝对路径，或在设置中将“漫画快捷订阅路径模板”改为绝对路径'
+							});
+						}
 					}
 				} catch {
 					// 默认路径只是便捷填充，失败不影响作品查询结果
@@ -463,11 +479,21 @@
 								<Table.Header>
 									<Table.Row>
 										<Table.Head class="w-[20%]">名称</Table.Head>
-										<Table.Head class="w-[30%]">下载路径</Table.Head>
+										<Table.Head class={key === 'manga' ? 'w-[35%]' : 'w-[30%]'}>
+											下载路径
+										</Table.Head>
 										<Table.Head class="w-[15%]">最新视频时间</Table.Head>
-										<Table.Head class="w-[15%]">过滤规则</Table.Head>
-										<Table.Head class="w-[10%]">启用状态</Table.Head>
-										<Table.Head class="w-[10%] text-right">操作</Table.Head>
+										{#if key !== 'manga'}
+											<Table.Head class="w-[15%]">过滤规则</Table.Head>
+										{/if}
+										<Table.Head class={key === 'manga' ? 'w-[15%]' : 'w-[10%]'}>
+											启用状态
+										</Table.Head>
+										<Table.Head
+											class={key === 'manga' ? 'w-[15%] text-right' : 'w-[10%] text-right'}
+										>
+											操作
+										</Table.Head>
 									</Table.Row>
 								</Table.Header>
 								<Table.Body>
@@ -497,27 +523,29 @@
 													</Badge>
 												{/if}
 											</Table.Cell>
-											<Table.Cell>
-												{#if source.rule && source.rule.length > 0}
-													<Tooltip.Root disableHoverableContent={true}>
-														<Tooltip.Trigger>
-															<Badge
-																variant="secondary"
-																class="flex w-fit cursor-help items-center gap-1.5"
-															>
-																{source.rule.length} 条规则
-															</Badge>
-														</Tooltip.Trigger>
-														<Tooltip.Content>
-															<p class="text-xs">{source.ruleDisplay}</p>
-														</Tooltip.Content>
-													</Tooltip.Root>
-												{:else}
-													<Badge variant="secondary" class="flex w-fit items-center gap-1.5">
-														-
-													</Badge>
-												{/if}
-											</Table.Cell>
+											{#if key !== 'manga'}
+												<Table.Cell>
+													{#if source.rule && source.rule.length > 0}
+														<Tooltip.Root disableHoverableContent={true}>
+															<Tooltip.Trigger>
+																<Badge
+																	variant="secondary"
+																	class="flex w-fit cursor-help items-center gap-1.5"
+																>
+																	{source.rule.length} 条规则
+																</Badge>
+															</Tooltip.Trigger>
+															<Tooltip.Content>
+																<p class="text-xs">{source.ruleDisplay}</p>
+															</Tooltip.Content>
+														</Tooltip.Root>
+													{:else}
+														<Badge variant="secondary" class="flex w-fit items-center gap-1.5">
+															-
+														</Badge>
+													{/if}
+												</Table.Cell>
+											{/if}
 											<Table.Cell>
 												{#if source.enabled}
 													<Badge
@@ -552,21 +580,23 @@
 														<p class="text-xs">编辑</p>
 													</Tooltip.Content>
 												</Tooltip.Root>
-												<Tooltip.Root disableHoverableContent={true}>
-													<Tooltip.Trigger>
-														<Button
-															size="sm"
-															variant="outline"
-															onclick={() => openEvaluateRules(key, source)}
-															class="h-8 w-8 p-0"
-														>
-															<ListRestartIcon class="h-3 w-3" />
-														</Button>
-													</Tooltip.Trigger>
-													<Tooltip.Content>
-														<p class="text-xs">重新评估规则</p>
-													</Tooltip.Content>
-												</Tooltip.Root>
+												{#if key !== 'manga'}
+													<Tooltip.Root disableHoverableContent={true}>
+														<Tooltip.Trigger>
+															<Button
+																size="sm"
+																variant="outline"
+																onclick={() => openEvaluateRules(key, source)}
+																class="h-8 w-8 p-0"
+															>
+																<ListRestartIcon class="h-3 w-3" />
+															</Button>
+														</Tooltip.Trigger>
+														<Tooltip.Content>
+															<p class="text-xs">重新评估规则</p>
+														</Tooltip.Content>
+													</Tooltip.Root>
+												{/if}
 												<Tooltip.Root disableHoverableContent={true}>
 													<Tooltip.Trigger>
 														<Button
@@ -579,7 +609,9 @@
 														</Button>
 													</Tooltip.Trigger>
 													<Tooltip.Content>
-														<p class="text-xs">全量更新视频</p>
+														<p class="text-xs">
+															{key === 'manga' ? '全量更新漫画' : '全量更新视频'}
+														</p>
 													</Tooltip.Content>
 												</Tooltip.Root>
 												{#if activeTab !== 'watch_later'}
@@ -652,12 +684,16 @@
 			<div class="mt-6 space-y-6">
 				<!-- 下载路径 -->
 				<div>
-					<Label for="edit-path" class="text-sm font-medium">下载路径</Label>
+					<Label for="edit-path" class="text-sm font-medium">
+						{editingType === 'manga' ? '作品目录（绝对路径）' : '下载路径'}
+					</Label>
 					<Input
 						id="edit-path"
 						type="text"
 						bind:value={editForm.path}
-						placeholder="请输入下载路径，例如：/path/to/download"
+						placeholder={editingType === 'manga'
+							? '请输入该作品目录的绝对路径，例如：/path/to/manga/作品名'
+							: '请输入下载路径，例如：/path/to/download'}
 						class="mt-2"
 					/>
 				</div>
@@ -777,25 +813,36 @@
 	<AlertDialog.Root bind:open={showFullSyncDialog}>
 		<AlertDialog.Content>
 			<AlertDialog.Header>
-				<AlertDialog.Title>全量更新视频</AlertDialog.Title>
+				<AlertDialog.Title>
+					{fullSyncType === 'manga' ? '全量更新漫画' : '全量更新视频'}
+				</AlertDialog.Title>
 				<AlertDialog.Description>
-					确定要全量更新视频源 <strong>"{fullSyncSource?.name}"</strong> 吗？<br />
-					该操作会获取该视频源下所有当前存在的视频，移除数据库中已不存在于该源的视频及其分页数据，<span
-						class="text-destructive font-medium">无法撤销</span
-					>。<br /><br />
-					请谨慎对“稍后再看”执行全量更新操作，因为其视频源本身就具有较强的时效性，执行全量更新可能导致大量视频被移除。<br
-					/>
+					{#if fullSyncType === 'manga'}
+						确定要全量更新漫画源 <strong>"{fullSyncSource?.name}"</strong> 吗？<br />
+						该操作会获取该漫画源下所有当前存在的章节，补录缺失章节并移除数据库中已不存在于该源的章节及其分页数据，<span
+							class="text-destructive font-medium">无法撤销</span
+						>。<br />
+					{:else}
+						确定要全量更新视频源 <strong>"{fullSyncSource?.name}"</strong> 吗？<br />
+						该操作会获取该视频源下所有当前存在的视频，移除数据库中已不存在于该源的视频及其分页数据，<span
+							class="text-destructive font-medium">无法撤销</span
+						>。<br /><br />
+						请谨慎对“稍后再看”执行全量更新操作，因为其视频源本身就具有较强的时效性，执行全量更新可能导致大量视频被移除。<br
+						/>
+					{/if}
 				</AlertDialog.Description>
 			</AlertDialog.Header>
 			<div class="rounded-lg border border-orange-200 bg-orange-50 p-3">
 				<div class="mb-2 flex items-center space-x-2">
 					<Checkbox id="delete-local" bind:checked={fullSyncDeleteLocal} />
 					<Label for="delete-local" class="text-sm font-medium text-orange-700">
-						⚠️ 同时删除本地视频文件夹
+						⚠️ {fullSyncType === 'manga' ? '同时删除本地 CBZ 文件' : '同时删除本地视频文件夹'}
 					</Label>
 				</div>
 				<p class="text-xs leading-relaxed text-orange-700">
-					删除多余视频时同时删除视频对应的本地文件夹，请谨慎勾选
+					{fullSyncType === 'manga'
+						? '删除多余章节记录时同时删除对应的本地 CBZ 文件（.pages 暂存目录无论是否勾选都会清理）'
+						: '删除多余视频时同时删除视频对应的本地文件夹，请谨慎勾选'}
 				</p>
 			</div>
 			<AlertDialog.Footer>
@@ -946,7 +993,9 @@
 					</div>
 				{/if}
 				<div class="mt-4">
-					<Label for="path" class="text-sm font-medium">下载路径</Label>
+					<Label for="path" class="text-sm font-medium">
+						{addDialogType === 'manga' ? '作品目录（绝对路径）' : '下载路径'}
+					</Label>
 					{#if addDialogType === 'favorites'}
 						<Input
 							id="path"
@@ -968,7 +1017,7 @@
 							id="path"
 							type="text"
 							bind:value={mangaForm.path}
-							placeholder="请输入下载路径，例如：/path/to/download"
+							placeholder="请输入该作品目录的绝对路径，例如：/path/to/manga/作品名"
 							class="mt-1"
 						/>
 					{:else}
