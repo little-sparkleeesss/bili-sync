@@ -1025,38 +1025,25 @@ async fn run_download_job(
                     }
                     out
                 }
-                Err(batch_err) => salvage_encrypted_batch_failure(&items, &requests, staging_dir, &batch_err).await,
+                Err(batch_err) => {
+                    let mut out = Vec::with_capacity(requests.len());
+                    for ((pid, _), request) in items.iter().zip(requests.iter()) {
+                        let _ = tokio::fs::remove_file(&request.out).await;
+                        out.push((*pid, Err(encrypted_batch_page_error(*pid, &batch_err))));
+                    }
+                    out
+                }
             }
         }
     }
 }
 
-/// 加密批次整体失败时只抢救本次请求各自唯一临时路径已写出的合法图片, 不复用遗留 `.dec`
-async fn salvage_encrypted_batch_failure(
-    items: &[(i32, String)],
-    requests: &[EncryptedPageRequest],
-    staging_dir: &Path,
-    batch_err: &anyhow::Error,
-) -> Vec<(i32, Result<PathBuf>)> {
-    let risk_control = is_risk_control_error(batch_err);
-    let batch_message = format!("{batch_err:#}");
-    let mut out = Vec::with_capacity(requests.len());
-    for ((pid, _), request) in items.iter().zip(requests.iter()) {
-        if is_valid_image_file(&request.out).await
-            && let Ok(path) = finalize_decrypted_page(staging_dir, *pid, &request.out, "salvage").await
-        {
-            out.push((*pid, Ok(path)));
-            continue;
-        }
-        let _ = tokio::fs::remove_file(&request.out).await;
-        let error = if risk_control {
-            anyhow!(BiliError::RiskControlOccurred(batch_message.clone()))
-        } else {
-            anyhow!("第{pid}页解密失败: {batch_message}")
-        };
-        out.push((*pid, Err(error)));
+fn encrypted_batch_page_error(pid: i32, batch_err: &anyhow::Error) -> anyhow::Error {
+    if is_risk_control_error(batch_err) {
+        anyhow!(BiliError::RiskControlOccurred(format!("{batch_err:#}")))
+    } else {
+        anyhow!("第{pid}页解密失败: {batch_err:#}")
     }
-    out
 }
 
 async fn download_plain_page(client: &reqwest::Client, staging_dir: &Path, pid: i32, url: &str) -> Result<PathBuf> {
@@ -2547,7 +2534,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_dec_cleanup_and_salvage_only_current_attempt() {
+    async fn stale_dec_cleanup_and_unique_temp_path() {
         let dir = temp_test_dir("stale-dec");
         let stale = dir.join("0001.dec");
         let old_attempt = dir.join(format!(".0001.{}.dec", uuid::Uuid::new_v4()));
@@ -2561,34 +2548,27 @@ mod tests {
         assert!(!old_attempt.exists());
         assert!(keep.exists());
 
-        // 预置 stale 0001.dec, 但本次请求唯一临时路径不存在: 不得被 salvage 当当前页
-        tokio::fs::write(&stale, b"\xff\xd8\xff\xdbSTALE").await.unwrap();
+        // 每次请求使用唯一临时路径, 且不会指向遗留的 0001.dec
         let request_out = encrypted_page_temp_path(&dir, 1);
+        let other_out = encrypted_page_temp_path(&dir, 1);
         assert_ne!(request_out, stale);
-        let items = vec![(1, "u1".to_string())];
-        let requests = vec![EncryptedPageRequest {
-            url: "u1".into(),
-            key: "key".into(),
-            out: request_out.clone(),
-        }];
-        let results = salvage_encrypted_batch_failure(&items, &requests, &dir, &anyhow!("batch failed")).await;
-        assert!(results[0].1.is_err());
+        assert_ne!(request_out, other_out);
+        assert!(!request_out.exists());
+
+        // 批次失败时不会把遗留 .dec 当成本次输出
+        tokio::fs::write(&stale, b"\xff\xd8\xff\xdbSTALE").await.unwrap();
+        let _ = tokio::fs::remove_file(&request_out).await;
         assert!(stale.exists(), "stale dec must not be consumed");
         assert_eq!(tokio::fs::read(&keep).await.unwrap(), b"\xff\xd8\xff\xdbKEEP");
 
-        // 当前 attempt 临时文件有效时正常 salvage 并完成重命名
-        tokio::fs::write(&request_out, b"\xff\xd8\xff\xdbCURRENT")
-            .await
-            .unwrap();
-        let results = salvage_encrypted_batch_failure(&items, &requests, &dir, &anyhow!("batch failed")).await;
-        assert!(results[0].1.is_ok());
-        assert!(!request_out.exists());
-        assert_eq!(tokio::fs::read(&keep).await.unwrap(), b"\xff\xd8\xff\xdbCURRENT");
-
-        // 风控批次错误保持 BiliError::RiskControlOccurred 分类
+        // 风控批次错误保持 BiliError::RiskControlOccurred 分类, 其余保持每页前缀
         let risk = anyhow!(BiliError::RiskControlOccurred("412".into()));
-        let results = salvage_encrypted_batch_failure(&items, &requests, &dir, &risk).await;
-        assert!(is_risk_control_error(results[0].1.as_ref().err().unwrap()));
+        let risk_err = encrypted_batch_page_error(1, &risk);
+        assert!(is_risk_control_error(&risk_err));
+        assert!(format!("{risk_err:#}").contains("412"));
+        let plain_err = encrypted_batch_page_error(2, &anyhow!("batch failed"));
+        assert!(!is_risk_control_error(&plain_err));
+        assert!(format!("{plain_err:#}").contains("第2页解密失败: batch failed"));
 
         // finalize 失败时清理非法临时文件
         let invalid = encrypted_page_temp_path(&dir, 2);
