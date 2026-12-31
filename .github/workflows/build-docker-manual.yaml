@@ -11,10 +11,6 @@ on:
           - linux/amd64,linux/arm64
           - linux/amd64
           - linux/arm64
-      tags:
-        description: 镜像 tag(逗号分隔,默认 latest)
-        type: string
-        default: latest
 
 env:
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/bili-sync-rs
@@ -129,15 +125,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Create and push manifest list
-        env:
-          TAGS: ${{ inputs.tags }}
         run: |
-          args=()
-          IFS=',' read -ra tags <<< "$TAGS"
-          for tag in "${tags[@]}"; do
-            tag="${tag//[[:space:]]/}"
-            [ -n "$tag" ] && args+=(-t "${{ env.IMAGE_NAME }}:$tag")
-          done
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="nightly"
+          fi
+          args=(-t "${{ env.IMAGE_NAME }}:$tag")
           for digest in digests/*.txt; do
             args+=("${{ env.IMAGE_NAME }}@$(cat "$digest")")
           done
