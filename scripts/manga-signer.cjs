@@ -497,12 +497,22 @@ function requestOnce(target, options, body) {
   });
 }
 
-async function request(url, options, body, redirectCount) {
+async function request(url, options, body, redirectCount, deadline) {
   options = options || {};
   redirectCount = redirectCount || 0;
   REQUEST_COUNT++;
   const target = normalizeUrl(url);
-  const res = await requestOnce(target, options, body);
+  if (deadline === undefined) {
+    const overrideTotal = Number(options.totalTimeoutMs);
+    const totalTimeoutMs =
+      Number.isFinite(overrideTotal) && overrideTotal > 0 ? overrideTotal : REQUEST_TOTAL_TIMEOUT_MS;
+    deadline = Date.now() + totalTimeoutMs;
+  }
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
+    throw new Error("Request timed out (total timeout budget exhausted)");
+  }
+  const res = await requestOnce(target, Object.assign({}, options, { totalTimeoutMs: remaining }), body);
   if ([301, 302, 303, 307, 308].includes(res.status) && res.headers && res.headers.location) {
     if (redirectCount >= MAX_REDIRECTS) {
       throw new Error("Too many redirects: " + shortUrl(target));
@@ -540,7 +550,7 @@ async function request(url, options, body, redirectCount) {
       }
       nextOptions = Object.assign({}, nextOptions, { headers });
     }
-    return request(nextTarget, nextOptions, nextBody, redirectCount + 1);
+    return request(nextTarget, nextOptions, nextBody, redirectCount + 1, deadline);
   }
   return res;
 }
@@ -553,6 +563,17 @@ function httpStatusError(prefix, status, url) {
   const msg = prefix + " HTTP " + status + ": " + shortUrl(url);
   if (status === 412) return new Error("[risk-control] " + msg);
   return new Error(msg);
+}
+
+function isRiskControlError(error) {
+  const message = error && error.message !== undefined ? String(error.message) : String(error || "");
+  return message.indexOf("[risk-control]") >= 0;
+}
+
+function riskControlError(error) {
+  const raw = error && error.message !== undefined ? String(error.message) : String(error || "");
+  const safe = sanitizeErrorMessage(raw);
+  return new Error(safe.indexOf("[risk-control]") === 0 ? safe : "[risk-control] " + safe);
 }
 
 async function fetchText(url) {
@@ -871,21 +892,85 @@ function contextBootstrap() {
     }
     return out;
   }
+  function utf8BytesView(input) {
+    if (!input) return null;
+    if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    if (ArrayBuffer.isView && ArrayBuffer.isView(input)) {
+      return new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength);
+    }
+    if (typeof input.byteLength === "number" && typeof input.buffer === "undefined") {
+      return new Uint8Array(input);
+    }
+    if (typeof input.length === "number") return input;
+    return null;
+  }
   function TextEncoder() {}
   TextEncoder.prototype.encode = function (str) {
     return utf8Encode(__String(str));
   };
   TextEncoder.prototype.encodeInto = function (str, dest) {
     const text = __String(str);
-    const bytes = utf8Encode(text);
-    const written = __Math.min(bytes.length, dest.length);
-    for (let i = 0; i < written; i++) dest[i] = bytes[i];
-    return { read: text.length, written: written };
+    const destLen = dest && typeof dest.length === "number" ? dest.length : 0;
+    let read = 0;
+    let written = 0;
+    while (read < text.length) {
+      const first = text.charCodeAt(read);
+      let code = first;
+      let units = 1;
+      if (first >= 0xd800 && first <= 0xdbff) {
+        if (read + 1 < text.length) {
+          const next = text.charCodeAt(read + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            units = 2;
+            code = 0x10000 + ((first - 0xd800) << 10) + (next - 0xdc00);
+          } else {
+            code = 0xfffd;
+          }
+        } else {
+          code = 0xfffd;
+        }
+      } else if (first >= 0xdc00 && first <= 0xdfff) {
+        code = 0xfffd;
+      }
+      let need;
+      let b0 = 0;
+      let b1 = 0;
+      let b2 = 0;
+      let b3 = 0;
+      if (code < 0x80) {
+        need = 1;
+        b0 = code;
+      } else if (code < 0x800) {
+        need = 2;
+        b0 = 0xc0 | (code >> 6);
+        b1 = 0x80 | (code & 63);
+      } else if (code < 0x10000) {
+        need = 3;
+        b0 = 0xe0 | (code >> 12);
+        b1 = 0x80 | ((code >> 6) & 63);
+        b2 = 0x80 | (code & 63);
+      } else {
+        need = 4;
+        b0 = 0xf0 | (code >> 18);
+        b1 = 0x80 | ((code >> 12) & 63);
+        b2 = 0x80 | ((code >> 6) & 63);
+        b3 = 0x80 | (code & 63);
+      }
+      if (written + need > destLen) break;
+      dest[written++] = b0;
+      if (need > 1) dest[written++] = b1;
+      if (need > 2) dest[written++] = b2;
+      if (need > 3) dest[written++] = b3;
+      read += units;
+    }
+    return { read: read, written: written };
   };
   function TextDecoder() {}
   TextDecoder.prototype.decode = function (bytes) {
     if (!bytes) return "";
-    return utf8Decode(bytes);
+    const view = utf8BytesView(bytes);
+    if (!view) return "";
+    return utf8Decode(view);
   };
   g.TextEncoder = TextEncoder;
   g.TextDecoder = TextDecoder;
@@ -999,6 +1084,14 @@ function contextBootstrap() {
     }
     for (let i = 0; i < due.length; i++) {
       const timer = due[i];
+      let active = false;
+      for (let j = 0; j < timers.length; j++) {
+        if (timers[j] === timer) {
+          active = true;
+          break;
+        }
+      }
+      if (!active) continue;
       if (timer.interval) timer.due = now + timer.interval;
       else removeTimer(timer.id);
       try {
@@ -1310,8 +1403,22 @@ function contextBootstrap() {
     hash: "",
   };
   g.history = { length: 1, state: null };
-  g.localStorage = { getItem: __noop, setItem: __noop, removeItem: __noop };
-  g.sessionStorage = { getItem: __noop, setItem: __noop, removeItem: __noop };
+  function createStorageStub() {
+    return {
+      length: 0,
+      getItem: function () {
+        return null;
+      },
+      setItem: __noop,
+      removeItem: __noop,
+      clear: __noop,
+      key: function () {
+        return null;
+      },
+    };
+  }
+  g.localStorage = createStorageStub();
+  g.sessionStorage = createStorageStub();
   g.matchMedia = function () {
     return {
       matches: false,
@@ -1860,7 +1967,9 @@ function installSandboxCrypto(ctx) {
     const dataB64 = toB64FromData(data);
     return safeThen(safeAsync(function(onOk, onFail) {
       HB.subtleDigest(algName, dataB64, onOk, onFail);
-    }), fromB64);
+    }), function(b64) {
+      return fromB64(b64).buffer;
+    });
   };
   subtle.importKey = function(format, keyData, alg, extractable, usages) {
     const kd = format === 'jwk' ? JSON.stringify(keyData) : toB64FromData(keyData);
@@ -2236,19 +2345,29 @@ async function probeSnWithCookie(snCandidates, baseMeta) {
   for (const s of snCandidates || []) push(s);
   let lastError = "";
   for (const candidate of candidates) {
+    let res;
     try {
       const testRt = await runtime(Object.assign({}, baseMeta, { sn: candidate }));
-      const res = await sendTwirp("ComicDetail", { comic_id: PROBE_COMIC_ID }, PROBE_COMIC_ID, candidate, testRt, {
+      res = await sendTwirp("ComicDetail", { comic_id: PROBE_COMIC_ID }, PROBE_COMIC_ID, candidate, testRt, {
         totalTimeoutMs: PROBE_SN_TIMEOUT_MS,
       });
-      if (!res.error && res.data) {
-        RUNTIME_CACHE = null;
-        return candidate;
-      }
-      lastError = (res && res.error) || "empty response";
     } catch (e) {
+      if (isRiskControlError(e)) {
+        RUNTIME_CACHE = null;
+        throw riskControlError(e);
+      }
       lastError = e && e.message ? e.message : String(e);
+      continue;
     }
+    if (!res.error && res.data) {
+      RUNTIME_CACHE = null;
+      return candidate;
+    }
+    if (res && res.error && isRiskControlError(res.error)) {
+      RUNTIME_CACHE = null;
+      throw riskControlError(res.error);
+    }
+    lastError = (res && res.error) || "empty response";
   }
   RUNTIME_CACHE = null;
   throw new Error("Unable to verify x-bili-data-sn: " + lastError);
@@ -2359,6 +2478,13 @@ function syncRuntimeSession(rt) {
   setContextJson(rt.ctx, "MC", parseCookies(cookie));
 }
 
+/** Populate session globals before site scripts evaluate and the SDK installs. */
+function initRuntimeSession(ctx) {
+  if (!ctx) return;
+  syncRuntimeSession({ ctx });
+  ctx.z7_l9bt98 = JSON.stringify({ csClear: true, csTable: true, detail: {} });
+}
+
 async function runtime(meta) {
   const stamp = meta.version + "|" + meta.sn + "|" + meta.updatedAt;
   if (RUNTIME_CACHE && RUNTIME_CACHE.stamp === stamp) {
@@ -2375,6 +2501,7 @@ async function runtime(meta) {
   if (!meta.cryptoFile) {
     throw new Error("Cache meta is missing cryptoFile");
   }
+  initRuntimeSession(ctx);
   runScriptFile(meta.cryptoFile);
   runScriptFile(meta.fingerprintFile);
   runScriptFile(meta.clientFile);
@@ -2392,7 +2519,6 @@ async function runtime(meta) {
   if (!client || typeof client.m2 !== "function") {
     throw new Error("M2 SDK init failed: installSDK did not return m2");
   }
-  ctx.z7_l9bt98 = JSON.stringify({ csClear: true, csTable: true, detail: {} });
   const rt = { stamp, meta, ctx, bridge, spNK, client };
   syncRuntimeSession(rt);
   RUNTIME_CACHE = rt;
@@ -2408,6 +2534,7 @@ async function ensureRuntime() {
   try {
     meta = await bootstrap(false);
   } catch (e) {
+    if (isRiskControlError(e)) throw riskControlError(e);
     markRefreshFailed();
     throw e;
   }
@@ -2428,6 +2555,7 @@ async function ensureRuntime() {
       syncRuntimeSession(rt);
       return { meta: fresh, rt };
     } catch (refreshError) {
+      if (isRiskControlError(refreshError)) throw riskControlError(refreshError);
       markRefreshFailed();
       throw refreshError;
     }
@@ -2580,6 +2708,10 @@ async function callTwirp(method, payload, seedId, options) {
       res = again;
       if (again.rejected) markRefreshFailed();
     } catch (e) {
+      if (isRiskControlError(e)) {
+        log("Forced asset refresh hit risk control: " + sanitizeErrorMessage(e && e.message ? e.message : String(e)));
+        throw riskControlError(e);
+      }
       markRefreshFailed();
       log("Forced asset refresh failed: " + sanitizeErrorMessage(e && e.message ? e.message : String(e)));
     }
@@ -2759,7 +2891,15 @@ async function clearSandboxCryptoKeys(rt, options) {
       : Number.isFinite(envTimeout) && envTimeout > 0
         ? envTimeout
         : CLEAR_IMAGE_KEYS_TIMEOUT_MS;
+  const invalidateRuntime = () => {
+    if (RUNTIME_CACHE && RUNTIME_CACHE === rt) {
+      RUNTIME_CACHE = null;
+      IMAGE_DECRYPTOR_PROMISE = null;
+    }
+    SANDBOX_CRYPTO_KEYS.clear();
+  };
   await serializedDecrypt(rt, async () => {
+    let cleared = false;
     try {
       if (rt.spNK && typeof rt.spNK.clearImageKeys === "function") {
         const pending = rt.spNK.clearImageKeys();
@@ -2778,9 +2918,16 @@ async function clearSandboxCryptoKeys(rt, options) {
         } else {
           await awaitHostWithTimeout(pending, timeoutMs, "clearImageKeys");
         }
+        cleared = true;
       }
-    } finally {
+    } catch (e) {
+      invalidateRuntime();
+      throw e;
+    }
+    if (cleared) {
       SANDBOX_CRYPTO_KEYS.clear();
+    } else {
+      invalidateRuntime();
     }
   });
 }
@@ -3096,6 +3243,7 @@ module.exports = {
   sanitizeErrorMessage,
   shouldBypassProxy,
   bootstrap,
+  probeSnWithCookie,
   runtime,
   ensureRuntime,
   syncRuntimeSession,
