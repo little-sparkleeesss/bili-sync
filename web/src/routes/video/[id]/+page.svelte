@@ -271,6 +271,9 @@
 							}}
 							mode="page"
 							showActions={false}
+							chapterPackaged={videoData.video.manga_id != null
+								? videoData.video.download_status[4] === 7
+								: undefined}
 							customTitle="P{pageInfo.pid}: {pageInfo.name}"
 							customSubtitle=""
 							taskNames={videoData.video.manga_id != null
