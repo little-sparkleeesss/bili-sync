@@ -1391,6 +1391,94 @@ test("fetchImages decrypts via stub runtime and releases tracked promises", asyn
 });
 
 
+test("fetchImages retries once on transient code=1 bcode=4 decrypt failure", async () => {
+  const stubNames = {
+    wasmFile: "retry-stub.wasm",
+    spNKFile: "retry-stub.spNK.js",
+    cryptoFile: "retry-stub.crypto.js",
+    fingerprintFile: "retry-stub.fingerprint.js",
+    clientFile: "retry-stub.client.js",
+  };
+  const stubPaths = {};
+  for (const [key, name] of Object.entries(stubNames)) {
+    stubPaths[key] = path.join(mainCacheDir, name);
+  }
+  fs.writeFileSync(stubPaths.wasmFile, "retry-wasm-bytes");
+  fs.writeFileSync(
+    stubPaths.spNKFile,
+    "t.a0 = function() { return Promise.resolve(); };\n" +
+      "t.I = function() { return Promise.resolve('sig'); };\n" +
+      "t.D = function() { return Promise.resolve(''); };\n"
+  );
+  fs.writeFileSync(
+    stubPaths.cryptoFile,
+    "globalThis.CdnCryptoSDK = { installSDK: function() { return { m2: function() { return Promise.resolve('m2'); } }; } };\n"
+  );
+  fs.writeFileSync(stubPaths.fingerprintFile, "/* retry fingerprint */\n");
+  fs.writeFileSync(
+    stubPaths.clientFile,
+    "globalThis.__retryCalls = 0;\n" +
+      "globalThis.a1_h17mj9 = function(key, input, url, mode) {\n" +
+      "  globalThis.__retryCalls++;\n" +
+      "  if (globalThis.__retryCalls === 1) {\n" +
+      "    return Promise.resolve({ code: 1, bcode: 4, msg: '', data: new Uint8Array(0) });\n" +
+      "  }\n" +
+      "  return Promise.resolve({ code: 0, bcode: 0, data: Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]) });\n" +
+      "};\n"
+  );
+  const meta = Object.assign(
+    { version: signer.META_VERSION, ready: true, sn: "ITESTRETRY", updatedAt: "itest-retry-1" },
+    stubNames
+  );
+  const metaFile = path.join(mainCacheDir, "meta.json");
+  const refreshFile = path.join(mainCacheDir, ".refresh-failed");
+  fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2));
+
+  let requests = 0;
+  const server = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+    requests++;
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(Buffer.from([0x08, 0x99, 0x12, 0x34, 0x56, 0x78]));
+    });
+  });
+  const port = await listen(server);
+  const origCa = https.globalAgent.options.ca;
+  https.globalAgent.options.ca = TEST_TLS_CERT;
+  const origProxy = signer.SESSION.proxy;
+  const origNoProxy = signer.SESSION.noProxy;
+  try {
+    signer.SESSION.proxy = "";
+    signer.SESSION.noProxy = "";
+    signer.resetProxyStateForTest();
+    const outFile = path.join(baseTmpDir, "itest-retry-decrypted.jpg");
+    const result = await signer.COMMANDS["fetch-images"]({
+      images: [{ url: "https://127.0.0.1:" + port + "/enc.jpg", key: "PRIVATE_KEY", out: outFile }],
+      concurrency: 1,
+    });
+    assert.equal(result.results.length, 1);
+    assert.equal(result.results[0].ok, true, JSON.stringify(result));
+    assert.equal(result.results[0].encrypted, true);
+    assert.equal(requests, 2);
+    assert.equal(fs.readFileSync(outFile).subarray(0, 3).toString("hex"), "ffd8ff");
+  } finally {
+    signer.SESSION.proxy = origProxy;
+    signer.SESSION.noProxy = origNoProxy;
+    signer.resetProxyStateForTest();
+    if (origCa === undefined) delete https.globalAgent.options.ca;
+    else https.globalAgent.options.ca = origCa;
+    for (const file of [metaFile, refreshFile, ...Object.values(stubPaths)]) {
+      try {
+        fs.unlinkSync(file);
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    await closeServer(server);
+  }
+});
+
 // ---------------------------------------------------------------- Additional regression tests
 
 test("proxyAgent strips IPv6 proxy brackets and propagates TLS options with target identity", async () => {

@@ -393,6 +393,7 @@ const REQUEST_TOTAL_TIMEOUT_MS = (() => {
 })();
 const MAX_REDIRECTS = 5;
 const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
+const MAX_IMAGE_DECRYPT_ATTEMPTS = 3;
 
 function requestOnce(target, options, body) {
   return new Promise((resolve, reject) => {
@@ -2542,28 +2543,43 @@ async function fetchImageWithRuntime(getRuntime, item) {
   if (!item.url || typeof item.url !== "string") throw new Error("Missing url");
   if (!item.out || typeof item.out !== "string") throw new Error("Missing out path");
   const url = normalizeUrl(item.url);
-  // requestOnce sends Referer: https://manga.bilibili.com/ and browser UA by default.
-  const buf = await fetchBinary(url);
-  // Many `hit_encrpyt=true` URLs return plaintext JPEG directly; only decrypt DRM payloads.
-  const encrypted = isEncryptedPayload(buf);
-  let bytes = buf;
-  if (encrypted) {
-    if (!item.key) throw new Error("Missing key for encrypted image");
-    const rt = await getRuntime();
-    const decryptImage = await ensureImageDecryptor(rt);
-    // input Uint8Array is created inside ctx; decrypt runs under serializedDecrypt with numeric arg 3.
-    const input = contextBytesFromBase64(rt.ctx, buf);
-    const out = await serializedDecrypt(rt, () =>
-      awaitContext(rt.bridge, decryptImage(item.key, input, url, 3))
-    );
-    bytes = parseDecryptResultBytes(out);
+  for (let attempt = 1; ; attempt++) {
+    // requestOnce sends Referer: https://manga.bilibili.com/ and browser UA by default.
+    const buf = await fetchBinary(url);
+    // Many `hit_encrpyt=true` URLs return plaintext JPEG directly; only decrypt DRM payloads.
+    const encrypted = isEncryptedPayload(buf);
+    let bytes = buf;
+    if (encrypted) {
+      if (!item.key) throw new Error("Missing key for encrypted image");
+      const rt = await getRuntime();
+      const decryptImage = await ensureImageDecryptor(rt);
+      // input Uint8Array is created inside ctx; decrypt runs under serializedDecrypt with numeric arg 3.
+      const input = contextBytesFromBase64(rt.ctx, buf);
+      const out = await serializedDecrypt(rt, () =>
+        awaitContext(rt.bridge, decryptImage(item.key, input, url, 3))
+      );
+      // CDN rewrites the DRM payload on every response; occasionally a response is
+      // generated for a different ts (bcode=4), which a fresh fetch resolves.
+      if (out && out.code === 1 && out.bcode === 4 && attempt < MAX_IMAGE_DECRYPT_ATTEMPTS) {
+        log(
+          "Image decrypt failed (code=1 bcode=4), retrying with a fresh response (" +
+            attempt +
+            "/" +
+            (MAX_IMAGE_DECRYPT_ATTEMPTS - 1) +
+            "): " +
+            shortUrl(url)
+        );
+        continue;
+      }
+      bytes = parseDecryptResultBytes(out);
+    }
+    const format = sniffFormat(bytes);
+    if (format === "unknown") {
+      throw new Error("Downloaded bytes are not a supported image (" + bytes.length + " bytes)");
+    }
+    writeFileAtomic(item.out, bytes);
+    return { ok: true, format: format, encrypted: encrypted, bytes: bytes.length };
   }
-  const format = sniffFormat(bytes);
-  if (format === "unknown") {
-    throw new Error("Downloaded bytes are not a supported image (" + bytes.length + " bytes)");
-  }
-  writeFileAtomic(item.out, bytes);
-  return { ok: true, format: format, encrypted: encrypted, bytes: bytes.length };
 }
 
 async function fetchImages(params) {
